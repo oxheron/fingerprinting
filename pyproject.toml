@@ -1,0 +1,79 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "librarytranscribe"
+dynamic = ["version"]
+description = "Transcribe a FLAC library to drum MIDI and build audfprint fingerprints"
+readme = "docs/librarytranscribe.md"
+license-files = ["LICENSE-audfprint", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.10"
+# On Intel macOS (darwin/x86_64) several packages stopped publishing wheels
+# but still publish sdists, so an unconstrained resolve silently builds them
+# from source (llvmlite needs a full LLVM toolchain and the local builds
+# crash). The markers below cap those packages at the last release with an
+# Intel-mac wheel; every other platform (Windows, Linux, Apple Silicon) gets
+# the latest versions. Last-wheel versions: torch/torchaudio 2.2.2 (cp312 max,
+# so use Python <= 3.12 on Intel macs), numba 0.62.1, llvmlite 0.45.1.
+#
+# demucs >= 4.1 replaced torchaudio with sphn for audio I/O (we use neither —
+# audio is read with librosa/soundfile), so torch is the only GPU-flavored
+# package on Linux/ROCm and Windows. sphn has no Intel-mac wheel, so Intel
+# macs stay on demucs 4.0.x, whose torchaudio dep installs (wheel exists) but
+# is never used, and everything runs on CPU there anyway.
+#
+# The pinned audfprint fork and fingerprint_core are included in this wheel.
+# Do not add audfprint2 as a dependency: its numpy>=2.3 requirement cannot
+# coexist with the Intel-mac torch 2.2 wheel.
+dependencies = [
+    "mutagen",
+    "torch>=2.0,<2.3; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "torch>=2.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    # torch 2.2.2 predates numpy 2 and crashes interoperating with it
+    "numpy<2; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "numpy; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    # numba 0.62.1 pins llvmlite>=0.45,<0.46, so llvmlite lands on 0.45.1
+    "numba<0.63; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "scipy",
+    "librosa",
+    "soundfile",
+    "pretty_midi",
+    "demucs>=4.1; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "demucs>=4.0.1,<4.1; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "torchaudio<2.3; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "conformer",
+]
+
+[project.urls]
+Repository = "https://github.com/oxheron/librarytranscribe"
+
+[project.scripts]
+librarytranscribe = "librarytranscribe:main"
+
+# Version comes from __version__ in the module, so it is bumped in one place
+# and stays in sync with the release-asset download URL baked into it.
+[tool.hatch.version]
+path = "librarytranscribe.py"
+
+# LibraryTranscribe is the independently releasable artifact built at the
+# repository root. DrumSync stays outside this wheel; a later DrumSync build
+# can package drumsync + fingerprint_core + the same audfprint submodule.
+[tool.hatch.build]
+ignore-vcs = true
+exclude = [
+    "audfprint/.git/**",
+    "audfprint/tests/**",
+    "**/__pycache__/**",
+]
+
+[tool.hatch.build.targets.wheel]
+only-include = [
+    "librarytranscribe.py",
+    "fingerprint_core",
+    "audfprint/__init__.py",
+    "audfprint/audfprint_analyze.py",
+    "audfprint/audio_read.py",
+    "audfprint/hash_table.py",
+    "audfprint/stft.py",
+]

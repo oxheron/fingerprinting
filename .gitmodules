@@ -1,0 +1,4 @@
+[submodule "audfprint"]
+	path = audfprint
+	url = https://github.com/oxheron/audfprint.git
+	branch = master

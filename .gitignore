@@ -1,0 +1,11 @@
+dist/
+build/
+.venv/
+__pycache__
+*.py[cod]
+*.egg-info/
+.python-version
+.DS_Store
+*.afpk
+*.afpt
+*.pklz

@@ -1,0 +1,9 @@
+# audfprint core
+numpy
+scipy
+docopt
+joblib
+psutil
+audioread
+# drumsync real-time service (live-mic capture)
+sounddevice
