@@ -71,11 +71,11 @@ time; see EVENTS.md.
 
 | module        | job |
 |---------------|-----|
-| capture.py    | one source (live mic / shared-memory ring / file sim) -> mono float32 blocks @ 11025 Hz, each stamped with a stream-clock time, fanned out to N consumer queues (slow consumers drop oldest, capture never stalls) |
+| capture.py    | one source (live mic / shared-memory ring / file sim) -> mono float32 blocks @ 11025 Hz, each stamped with a physical capture time, fanned out to N consumer queues; ring-rate conversion uses a phase-continuous streaming FIR (slow consumers drop oldest, capture never stalls) |
 | audio_ring.py | read-only reader of the C++ app's shared-memory audio ring (`/tmp/audio` on macOS, `/dev/shm/audio` on Linux); lock-free via a single atomic u64 state word; `WavRing` test double backed by a WAV file |
 | filtering.py  | shared `harmonic-v1` soft harmonic/percussive filter and `DrumRobustAnalyzer`; use this analyzer for both database construction and live queries |
 | recognize.py  | DB in memory; SEARCHING (full `match_hashes` over the whole DB) -> LOCKED (verify against ONLY the locked track's hash dict at the expected offset, cheap) -> re-search after N strikes; distinct-track confidence margin; bounded affine clock model with hash-time wrap unwrapping |
-| position.py   | once locked, validates multiband GCC-PHAT against three temporal slices, requires two nearby slice estimates and a nearby estimate from the preceding cycle, fits bounded capture-clock drift, and publishes diagnostics plus accepted `precise_tracking` events |
+| position.py   | once locked, combines raw and harmonic-emphasized multiband GCC-PHAT across three temporal slices, narrows its lag search after acquisition, requires a nearby estimate from the preceding cycle, fits position directly against the physical capture clock, and publishes diagnostics plus accepted `precise_tracking` events |
 | pathmap.py    | `PathRemap`: turns a DB-stored track name (an absolute `.afpt` path from the build machine) into a local audio file under `--audio-root`; `infer_strip` finds how many leading components to drop by scoring the locally available audio subset |
 | service.py    | wires a source -> `Fanout` -> `Recognizer` + `PositionTracker`, publishes JSON lines on stdout |
 
@@ -98,19 +98,21 @@ transitions.
 | `follow_miss` | a verify cycle failed to confirm | `strikes`, `query_hashes` |
 | `lost`        | `max_strikes` misses in a row -> back to searching | `track` |
 | `precise_diagnostic` | every attempted precise refinement once reference audio is available | `track`, `status`, `reason`, temporal/band consensus metrics, per-slice results |
-| `precise_tracking` | accepted GCC-PHAT refinement (only when audio is resolvable and correlation is trustworthy) | `track`, `position`, `confidence`, `correlation_peak`, `drift_ppm`, `anchors` |
+| `precise_tracking` | accepted GCC-PHAT refinement (only when audio is resolvable and correlation is trustworthy) | `track`, `position`, `position_rate`, `confidence`, `correlation_peak`, `correlation_channels`, `drift_ppm`, `anchors` |
 | `error`       | non-fatal problem | `detail` |
 | `fatal`       | unrecoverable failure; the service exits after publishing it | `detail` |
 
 Notes on the fields:
 
-- `audio_ms` is the real-world capture time at the end of the newest block
+- `audio_ms` is the real-world capture time in milliseconds at the end of the newest block
   behind the event. Live mode derives individual block-end times from
   PortAudio's ADC clock. Ring mode derives them from the ring write-head
   timestamp and each block's distance behind that head, so blocks drained in
   one poll no longer share a timestamp. It's the only field tied to real
   time; project with
-  `song_pos(now_ms) = position + (now_ms - audio_ms)/1000`.
+  `song_pos(now_ms) = position + position_rate * (now_ms - audio_ms)/1000`
+  for `precise_tracking`. (`position_rate` is effectively 1.0 until the fine
+  tracker has enough anchors to estimate physical clock drift.)
 - `audio` echoes whatever the remap produced. With `--audio-root` set it's
   the local audio path; without it, it's the DB's stored name verbatim.
 - `position` (song seconds of the newest audio) means the same thing on
@@ -167,13 +169,17 @@ Notes on the fields:
   `depth` entries at build time, so some hot-bucket hashes can be missing,
   which is well within the follow threshold.
 - Only GCC-PHAT position tracking still needs the original audio. Precise
-  tracking splits its one-second window into three temporal slices. Within
-  each slice it divides 90-5000 Hz into four overlapping bands and requires
-  at least two strong, unambiguous band estimates to agree within 8 ms. At
-  least two slices must then agree within 15 ms, and that result must agree
-  within 15 ms of the preceding ~0.5-second correlation cycle. A localized
-  robot strike or one isolated false result therefore cannot move the
-  scheduler by itself. The
+  tracking computes both raw and `harmonic-v1` correlation channels and
+  accepts their agreement, or one independently strong channel. It splits
+  its one-second window into three temporal slices. Within each slice it
+  divides 90-5000 Hz into four overlapping bands and requires at least two
+  strong, unambiguous band estimates to agree within 8 ms. At least two
+  slices must then agree within 15 ms, and that result must agree within
+  15 ms of the preceding ~0.5-second correlation cycle. The lag search is
+  +/-300 ms while acquiring or recovering and +/-40 ms once settled. A
+  localized robot strike or one isolated false result therefore cannot move
+  the scheduler by itself. Accepted anchors are fit against physical capture
+  time rather than the nominal sample-count stream. The
   position tracker resolves the DB's stored track name to a local audio
   file via `pathmap.PathRemap` under `--audio-root`, using the strip depth
   inferred at startup; the same resolved path is echoed in the `locked`

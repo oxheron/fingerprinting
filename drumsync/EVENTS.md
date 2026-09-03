@@ -17,16 +17,20 @@ in the song, `audio_ms` is *when* that was, in real time.
 
 ## Projecting `position` to real time
 
-`position` is the playhead at the moment `audio_ms` was captured. Song time
-and real time both advance at 1 s/s, so at any later monotonic time:
+For a precise event, project its fitted physical-clock rate to a later
+monotonic time:
 
-    song_pos(now_mono_ms) = position + (now_mono_ms - audio_ms) / 1000
+    song_pos(now_mono_ms) = position + position_rate * (now_mono_ms - audio_ms) / 1000
+
+Coarse `locked`/`tracking` events do not carry `position_rate`; use 1.0 for
+them. `position_rate` is initially near 1.0 and changes only after the precise
+tracker has enough accepted anchors spanning enough time.
 
 `position` is an *in-song* time: it resets toward 0 at each song change and
 always stays within the current song's `[0, length]`, even though a session
 runs far longer. (Internally drumsync keeps a sample-counted stream clock
-that its DSP math is expressed in, but that clock is not emitted -- only
-`audio_ms` ties an event to real time.)
+for fingerprint analysis, while accepted precise anchors are fit directly
+against physical capture time. The internal sample clock is not emitted.)
 
 ---
 
@@ -130,10 +134,11 @@ are `consecutive_warmup`, `consecutive_disagreement`, `temporal_consensus`,
 ```json
 {"event":"precise_diagnostic", "track":"01. Rainy Day.flac",
  "status":"accepted", "reason":"accepted",
- "candidate_correction_ms":-12.4,
+ "candidate_correction_ms":-12.4, "search_margin_ms":40.0,
  "temporal_slices":3, "valid_slices":3, "consensus_slices":2,
  "temporal_spread_ms":4.1, "consecutive_delta_ms":3.2,
- "correlation_bands":3, "band_lag_spread_ms":0.62,
+ "correlation_bands":3, "correlation_channels":["raw+harmonic"],
+ "band_lag_spread_ms":0.62,
  "slices":[{"slice":0,"status":"valid","reason":"candidate",
              "correction_ms":-10.3,"correlation_bands":3}],
  "audio_ms":58248700}
@@ -145,11 +150,13 @@ Important fields:
 |-------|---------|
 | `status`, `reason` | final decision for this correlation cycle and why |
 | `candidate_correction_ms` | proposed movement relative to the current precise clock; absent when temporal consensus failed |
+| `search_margin_ms` | active one-sided lag search: about 300 ms while acquiring/recovering and 40 ms while settled |
 | `temporal_slices` | number of sections in the one-second live window (3) |
 | `valid_slices` | slices that passed multiband peak validation |
 | `consensus_slices` | valid slices in the best <=15 ms correction cluster; at least 2 are required |
 | `temporal_spread_ms` | correction spread inside the accepted temporal cluster |
 | `consecutive_delta_ms` | difference from the preceding cycle's candidate; <=15 ms is required; null during warmup |
+| `correlation_channels` | raw/harmonic channel decisions represented by the consensus slices |
 | `slices` | per-slice decision, correction, confidence, peak, supporting bands, and band lag spread |
 
 ## `precise_tracking`
@@ -163,6 +170,8 @@ after multiband, temporal-slice, and consecutive-cycle consensus. Same
 ```json
 {"event": "precise_tracking", "track": "01. Rainy Day.flac",
  "position": 49.5231, "confidence": 4.81, "correlation_peak": 0.38,
+ "position_rate": 1.0000732,
+ "correlation_channels": ["raw+harmonic"],
  "correlation_bands": 3, "band_lag_spread_ms": 0.62,
  "temporal_slices": 2, "temporal_spread_ms": 4.1,
  "consecutive_delta_ms": 3.2,
@@ -173,9 +182,11 @@ after multiband, temporal-slice, and consecutive-cycle consensus. Same
 |---------------|-------|---------|
 | `track`       | string | reference track used for this refinement |
 | `position`    | float | refined song seconds of the newest audio (the `audio_ms` instant) |
+| `position_rate` | float | fitted song-seconds per physical monotonic second; use when projecting `position` beyond `audio_ms` |
 | `confidence`  | float | GCC peak-to-strongest-sidelobe ratio (must be >= 1.35; higher is less ambiguous) |
 | `correlation_peak` | float | absolute normalized GCC-PHAT peak strength (must be >= 0.02) |
 | `correlation_bands` | int | number of trustworthy frequency-band estimates supporting the accepted lag (at least 2) |
+| `correlation_channels` | list[string] | raw/harmonic channel decisions represented by the accepted temporal slices |
 | `band_lag_spread_ms` | float | maximum lag disagreement among the supporting bands (at most 8 ms) |
 | `temporal_slices` | int | temporal sections supporting this correction (at least 2 of 3) |
 | `temporal_spread_ms` | float | correction disagreement among supporting temporal sections (at most 15 ms) |

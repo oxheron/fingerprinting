@@ -4,18 +4,26 @@ import threading
 
 import numpy as np
 
+from fingerprint_core.filtering import harmonic_emphasis
+
 from .capture import TARGET_SR
 from .pathmap import PathRemap
 
 WINDOW_SEC = 1.0
 INTERVAL_SEC = 0.5
-SEARCH_MARGIN_SEC = 0.15
+ACQUIRE_SEARCH_MARGIN_SEC = 0.30
+TRACK_SEARCH_MARGIN_SEC = 0.04
+# Backward-compatible name for callers that imported the old fixed margin.
+SEARCH_MARGIN_SEC = ACQUIRE_SEARCH_MARGIN_SEC
 MIN_PEAK_RATIO = 1.35
 MIN_PEAK_STRENGTH = 0.02
+SINGLE_CHANNEL_MIN_PEAK_RATIO = 1.75
+CHANNEL_DOMINANCE_RATIO = 1.5
 PEAK_EXCLUSION_SEC = 0.01
 PEAK_EDGE_SEC = 0.004
 MAX_DRIFT_PPM = 2000.0
 MULTIBAND_MAX_SPREAD_SEC = 0.008
+CHANNEL_MAX_SPREAD_SEC = 0.008
 TEMPORAL_SLICES = 3
 MIN_TEMPORAL_SLICES = 2
 TEMPORAL_MAX_SPREAD_SEC = 0.015
@@ -34,6 +42,10 @@ CorrelationPeak = collections.namedtuple(
     "CorrelationPeak", "lag strength ratio at_edge")
 MultibandPeak = collections.namedtuple(
     "MultibandPeak", "lag strength ratio at_edge bands lag_spread")
+TrackingPeak = collections.namedtuple(
+    "TrackingPeak",
+    "lag strength ratio at_edge bands lag_spread channel "
+    "channel_lag_spread")
 SliceEstimate = collections.namedtuple(
     "SliceEstimate", "index offset correction peak")
 TemporalConsensus = collections.namedtuple(
@@ -176,6 +188,88 @@ def multiband_gcc_phat_metrics(
         False,
         len(best),
         lag_spread)
+
+
+def dual_channel_gcc_phat_metrics(
+        raw_sig, raw_ref, harmonic_sig, harmonic_ref,
+        min_shift, max_shift,
+        exclusion_samples=1, edge_samples=0,
+        sample_rate=TARGET_SR, bands=DEFAULT_CORRELATION_BANDS,
+        min_bands=2, min_peak_ratio=MIN_PEAK_RATIO,
+        min_peak_strength=MIN_PEAK_STRENGTH,
+        single_channel_min_ratio=SINGLE_CHANNEL_MIN_PEAK_RATIO,
+        channel_dominance_ratio=CHANNEL_DOMINANCE_RATIO,
+        max_channel_spread_sec=CHANNEL_MAX_SPREAD_SEC):
+    """Combine raw and harmonic-emphasized waveform position estimates.
+
+    Normal-strength estimates are accepted when both channels agree. A single
+    channel may stand alone only with stronger peak separation, and must
+    clearly dominate when the other channel disagrees. This retains
+    percussion-led material through the raw channel while giving sustained
+    song content an independent vote when live drums contaminate the capture.
+    """
+    common = dict(
+        min_shift=min_shift,
+        max_shift=max_shift,
+        exclusion_samples=exclusion_samples,
+        edge_samples=edge_samples,
+        sample_rate=sample_rate,
+        bands=bands,
+        min_bands=min_bands,
+        min_peak_ratio=min_peak_ratio,
+        min_peak_strength=min_peak_strength,
+    )
+    candidates = []
+    raw = multiband_gcc_phat_metrics(raw_sig, raw_ref, **common)
+    if not raw.at_edge:
+        candidates.append(("raw", raw))
+    harmonic = multiband_gcc_phat_metrics(
+        harmonic_sig, harmonic_ref, **common)
+    if not harmonic.at_edge:
+        candidates.append(("harmonic", harmonic))
+
+    if len(candidates) == 2:
+        channel_spread = abs(raw.lag - harmonic.lag)
+        if channel_spread <= max_channel_spread_sec * float(sample_rate):
+            return TrackingPeak(
+                float(np.median([raw.lag, harmonic.lag])),
+                float(np.median([raw.strength, harmonic.strength])),
+                float(np.median([raw.ratio, harmonic.ratio])),
+                False,
+                min(raw.bands, harmonic.bands),
+                max(raw.lag_spread, harmonic.lag_spread),
+                "raw+harmonic",
+                float(channel_spread),
+            )
+
+    strong = [
+        (channel, peak) for channel, peak in candidates
+        if peak.ratio >= float(single_channel_min_ratio)
+    ]
+    if strong:
+        channel, peak = max(strong, key=lambda item: item[1].ratio)
+        other_ratio = (min(item[1].ratio for item in candidates)
+                       if len(candidates) == 2 else 0.0)
+        if (len(candidates) == 1 or
+                peak.ratio >= float(channel_dominance_ratio) * other_ratio):
+            channel_spread = (abs(raw.lag - harmonic.lag)
+                              if len(candidates) == 2 else 0.0)
+            return TrackingPeak(
+                peak.lag, peak.strength, peak.ratio, False,
+                peak.bands, peak.lag_spread, channel, channel_spread)
+
+    best = (max(candidates, key=lambda item: item[1].ratio)[1]
+            if candidates else None)
+    return TrackingPeak(
+        0.0,
+        0.0 if best is None else best.strength,
+        0.0 if best is None else best.ratio,
+        True,
+        0 if best is None else best.bands,
+        0.0 if best is None else best.lag_spread,
+        "none",
+        0.0,
+    )
 
 
 def temporal_consensus(estimates, min_slices=MIN_TEMPORAL_SLICES,
@@ -340,8 +434,11 @@ class PositionTracker(threading.Thread):
 
     def __init__(self, audio_queue, publish, interval=INTERVAL_SEC,
                  window=WINDOW_SEC, path_remap=None,
+                 acquire_search_margin=ACQUIRE_SEARCH_MARGIN_SEC,
+                 track_search_margin=TRACK_SEARCH_MARGIN_SEC,
                  min_peak_ratio=MIN_PEAK_RATIO,
                  min_peak_strength=MIN_PEAK_STRENGTH,
+                 single_channel_min_peak_ratio=SINGLE_CHANNEL_MIN_PEAK_RATIO,
                  correlation_bands=DEFAULT_CORRELATION_BANDS,
                  min_correlation_bands=2,
                  temporal_slices=TEMPORAL_SLICES,
@@ -354,9 +451,17 @@ class PositionTracker(threading.Thread):
         self.remap = path_remap or PathRemap()
         self.interval = interval
         self.window_samples = int(window * TARGET_SR)
-        self.margin_samples = int(SEARCH_MARGIN_SEC * TARGET_SR)
+        self.acquire_margin_samples = int(
+            float(acquire_search_margin) * TARGET_SR)
+        self.track_margin_samples = int(
+            float(track_search_margin) * TARGET_SR)
+        if self.acquire_margin_samples < self.track_margin_samples:
+            raise ValueError(
+                "acquire_search_margin must be >= track_search_margin")
         self.min_peak_ratio = float(min_peak_ratio)
         self.min_peak_strength = float(min_peak_strength)
+        self.single_channel_min_peak_ratio = float(
+            single_channel_min_peak_ratio)
         self.correlation_bands = tuple(correlation_bands)
         self.min_correlation_bands = int(min_correlation_bands)
         self.temporal_slices = int(temporal_slices)
@@ -369,10 +474,13 @@ class PositionTracker(threading.Thread):
         self._next_t = None
 
         self._ref_audio = None
+        self._ref_harmonic = None
+        self._harmonic_thread = None
         self._ref_name = None
         self._failed_ref_name = None
         self._clock = ClockDriftEstimator()
         self._previous_candidate = None  # (live_center, affine offset)
+        self._rejected_cycles = 0
         self._generation = 0
         self.last_audio_ms = None  # end timestamp of the newest block used
         self._lock = threading.Lock()
@@ -380,7 +488,8 @@ class PositionTracker(threading.Thread):
 
     def _emit(self, event):
         """Publish an event stamped at the newest sample behind it."""
-        event["audio_ms"] = self.last_audio_ms
+        event["audio_ms"] = (None if self.last_audio_ms is None else
+                             int(round(self.last_audio_ms)))
         self.publish(event)
 
     def _pretty(self, track_name):
@@ -421,6 +530,11 @@ class PositionTracker(threading.Thread):
                     "band_lag_spread_ms": round(
                         1000.0 * peak.lag_spread / TARGET_SR, 3),
                 })
+                channel = getattr(peak, "channel", None)
+                if channel is not None:
+                    item["correlation_channel"] = channel
+                    item["channel_lag_spread_ms"] = round(
+                        1000.0 * peak.channel_lag_spread / TARGET_SR, 3)
             diagnostics.append(item)
         return diagnostics
 
@@ -439,18 +553,31 @@ class PositionTracker(threading.Thread):
             return False, delta, "consecutive_disagreement", previous[1]
         return True, delta, "accepted", previous[1]
 
-    def _clear_consecutive(self, generation):
-        """Break the chain when a cycle produces no trustworthy candidate."""
+    def _clear_consecutive(self, generation, rejected=False):
+        """Break the confirmation chain, optionally widening reacquisition."""
         with self._lock:
             if generation == self._generation:
                 self._previous_candidate = None
+                if rejected:
+                    self._rejected_cycles += 1
 
-    def set_lock(self, track_name, rough_offset, rate=1.0, at_time=0.0):
+    def _margin_samples(self):
+        """Use a narrow lag search only while precise tracking is settled."""
+        if self._clock.n_anchors() and not self._rejected_cycles:
+            return self.track_margin_samples
+        return self.acquire_margin_samples
+
+    def set_lock(self, track_name, rough_offset, rate=1.0, at_time=0.0,
+                 capture_time=None):
         """Set a coarse stream->track mapping supplied by the recognizer.
 
         Return True only when the reference waveform was loaded successfully.
         The lock itself remains valid when this returns False; only precise
         tracking (and consumers that require it) should be disabled.
+
+        ``rough_offset`` is effective at the recognizer's sample-counted
+        ``at_time``. When ``capture_time`` is supplied, translate that anchor
+        onto the physical monotonic capture clock used by precise tracking.
         """
         with self._lock:
             # Verification refreshes the coarse prior every few seconds. Do
@@ -460,13 +587,16 @@ class PositionTracker(threading.Thread):
                 return False
             if track_name != self._ref_name:
                 self._previous_candidate = None
+                self._rejected_cycles = 0
                 path = self.remap.resolve(track_name)
                 try:
                     self._ref_audio = _load_reference(path)
+                    self._ref_harmonic = None
                 except Exception as e:
                     print("position: cannot load reference %s (-> %s): %r"
                           % (track_name, path, e))
                     self._ref_audio = None
+                    self._ref_harmonic = None
                     self._ref_name = None
                     self._failed_ref_name = track_name
                     self._clock.reset()
@@ -475,23 +605,60 @@ class PositionTracker(threading.Thread):
                 self._ref_name = track_name
                 self._failed_ref_name = None
                 self._generation += 1
-                self._clock.reset(rough_offset, rate=rate, at_time=at_time)
+                clock_time, clock_offset = self._physical_prior(
+                    rough_offset, at_time, capture_time)
+                self._clock.reset(
+                    clock_offset, rate=rate, at_time=clock_time)
                 print("position: loaded reference (%d samples, %.1f s)"
                       % (len(self._ref_audio),
                          len(self._ref_audio) / float(TARGET_SR)))
+                # Whole-track harmonic preprocessing can take a few seconds.
+                # Raw precise tracking is immediately usable while a daemon
+                # prepares the independent harmonic channel in the background.
+                self._harmonic_thread = threading.Thread(
+                    target=self._prepare_harmonic_reference,
+                    args=(self._ref_audio, track_name),
+                    daemon=True,
+                    name="position-harmonic-reference",
+                )
+                self._harmonic_thread.start()
             else:
                 # Fingerprint follow anchors remain a useful prior until the
                 # first validated waveform anchor arrives. Afterwards the
                 # higher-resolution affine model is left undisturbed.
-                self._clock.set_prior(rough_offset, rate=rate,
-                                      at_time=at_time)
+                clock_time, clock_offset = self._physical_prior(
+                    rough_offset, at_time, capture_time)
+                self._clock.set_prior(
+                    clock_offset, rate=rate, at_time=clock_time)
             return self._ref_audio is not None
+
+    def _prepare_harmonic_reference(self, reference, track_name):
+        try:
+            harmonic = harmonic_emphasis(reference, TARGET_SR)
+        except Exception as error:
+            print("position: cannot prepare harmonic reference %s: %r" %
+                  (track_name, error))
+            return
+        with self._lock:
+            if (track_name == self._ref_name and
+                    reference is self._ref_audio):
+                self._ref_harmonic = harmonic
+
+    @staticmethod
+    def _physical_prior(rough_offset, stream_time, capture_time):
+        """Translate an effective stream offset to the capture clock."""
+        if capture_time is None:
+            return float(stream_time), float(rough_offset)
+        reference_position = float(stream_time) + float(rough_offset)
+        capture_time = float(capture_time)
+        return capture_time, reference_position - capture_time
 
     def set_lost(self):
         with self._lock:
             self._failed_ref_name = None
             self._clock.reset()
             self._previous_candidate = None
+            self._rejected_cycles = 0
             self._generation += 1
 
     def run(self):
@@ -521,6 +688,7 @@ class PositionTracker(threading.Thread):
     def _correlate(self, now):
         with self._lock:
             ref = self._ref_audio
+            ref_harmonic = self._ref_harmonic
             track_name = self._ref_name
             generation = self._generation
 
@@ -533,13 +701,21 @@ class PositionTracker(threading.Thread):
         live = self._buf[len(self._buf) - n:]
         live_rms = float(np.sqrt(np.mean(live ** 2)))
         if live_rms < 1e-5:
-            self._clear_consecutive(generation)
+            self._clear_consecutive(generation, rejected=True)
             self._emit_diagnostic(
                 track_name, "rejected", "silence",
                 window_seconds=round(n / float(TARGET_SR), 3),
                 rms=round(live_rms, 6))
             return
-        live_t0 = self._buf_t0 + (len(self._buf) - n) / float(TARGET_SR)
+        live_harmonic = (None if ref_harmonic is None else
+                         harmonic_emphasis(live, TARGET_SR))
+
+        # The fine clock is deliberately based on the physical capture epoch,
+        # not the nominal/sample-counted DSP stream. This is the same clock
+        # consumers use when projecting an event forward to schedule output.
+        capture_end = (float(self.last_audio_ms) / 1000.0
+                       if self.last_audio_ms is not None else float(now))
+        live_t0 = capture_end - n / float(TARGET_SR)
         live_center = live_t0 + n / (2.0 * TARGET_SR)
 
         boundaries = np.linspace(
@@ -552,11 +728,12 @@ class PositionTracker(threading.Thread):
         with self._lock:
             if generation != self._generation:
                 return
+            margin_samples = self._margin_samples()
             rough_center = self._clock.position_at(live_center)
             rough_slices = [self._clock.position_at(center)
                             for center in slice_centers]
         if rough_center is None:
-            self._clear_consecutive(generation)
+            self._clear_consecutive(generation, rejected=True)
             self._emit_diagnostic(
                 track_name, "rejected", "no_rough_position",
                 window_seconds=round(n / float(TARGET_SR), 3))
@@ -568,6 +745,8 @@ class PositionTracker(threading.Thread):
             start = int(boundaries[index])
             end = int(boundaries[index + 1])
             chunk = live[start:end]
+            harmonic_chunk = (None if live_harmonic is None else
+                              live_harmonic[start:end])
             rough_position = rough_slices[index]
             result_info = {
                 "index": index,
@@ -580,23 +759,39 @@ class PositionTracker(threading.Thread):
 
             chunk_n = len(chunk)
             ref_center = int(round(rough_position * TARGET_SR))
-            ref_start = ref_center - chunk_n // 2 - self.margin_samples
-            ref_len = chunk_n + 2 * self.margin_samples
+            ref_start = ref_center - chunk_n // 2 - margin_samples
+            ref_len = chunk_n + 2 * margin_samples
             ref_end = ref_start + ref_len
             if ref_start < 0 or ref_end > len(ref):
                 result_info["reason"] = "reference_boundary"
                 slice_results.append(result_info)
                 continue
 
-            peak = multiband_gcc_phat_metrics(
-                chunk, ref[ref_start:ref_end],
-                -2 * self.margin_samples, 0,
+            raw_ref = ref[ref_start:ref_end]
+            common = dict(
+                min_shift=-2 * margin_samples,
+                max_shift=0,
                 exclusion_samples=int(PEAK_EXCLUSION_SEC * TARGET_SR),
                 edge_samples=int(PEAK_EDGE_SEC * TARGET_SR),
                 bands=self.correlation_bands,
                 min_bands=self.min_correlation_bands,
                 min_peak_ratio=self.min_peak_ratio,
-                min_peak_strength=self.min_peak_strength)
+                min_peak_strength=self.min_peak_strength,
+            )
+            if ref_harmonic is None:
+                raw_peak = multiband_gcc_phat_metrics(
+                    chunk, raw_ref, **common)
+                peak = TrackingPeak(
+                    raw_peak.lag, raw_peak.strength, raw_peak.ratio,
+                    raw_peak.at_edge, raw_peak.bands, raw_peak.lag_spread,
+                    "raw", 0.0)
+            else:
+                peak = dual_channel_gcc_phat_metrics(
+                    chunk, raw_ref,
+                    harmonic_chunk, ref_harmonic[ref_start:ref_end],
+                    single_channel_min_ratio=(
+                        self.single_channel_min_peak_ratio),
+                    **common)
             result_info["peak"] = peak
             if peak.at_edge:
                 result_info["reason"] = "multiband_rejected"
@@ -605,7 +800,7 @@ class PositionTracker(threading.Thread):
 
             # The chunk begins `margin + position_error` samples into its
             # reference segment, so the GCC lag is the negative of that value.
-            correction = -(peak.lag + self.margin_samples) / float(TARGET_SR)
+            correction = -(peak.lag + margin_samples) / float(TARGET_SR)
             observed_position = rough_position + correction
             estimate = SliceEstimate(
                 index, observed_position - slice_centers[index],
@@ -624,6 +819,8 @@ class PositionTracker(threading.Thread):
             max_spread_sec=self.temporal_max_spread)
         diagnostic_fields = {
             "window_seconds": round(n / float(TARGET_SR), 3),
+            "search_margin_ms": round(
+                1000.0 * margin_samples / TARGET_SR, 3),
             "rms": round(live_rms, 6),
             "temporal_slices": self.temporal_slices,
             "valid_slices": consensus.valid_slices,
@@ -634,11 +831,16 @@ class PositionTracker(threading.Thread):
             "slices": self._slice_diagnostics(slice_results),
         }
         if not consensus.accepted:
-            self._clear_consecutive(generation)
+            self._clear_consecutive(generation, rejected=True)
             self._emit_diagnostic(
                 track_name, "rejected", "temporal_consensus",
                 **diagnostic_fields)
             return
+
+        channels = sorted({
+            getattr(estimate.peak, "channel", "raw")
+            for estimate in consensus.estimates
+        })
 
         correction = ((live_center + consensus.offset) - rough_center)
         diagnostic_fields.update({
@@ -648,6 +850,7 @@ class PositionTracker(threading.Thread):
             "confidence": round(consensus.ratio, 3),
             "correlation_peak": round(consensus.strength, 4),
             "correlation_bands": consensus.bands,
+            "correlation_channels": channels,
             "band_lag_spread_ms": round(
                 1000.0 * consensus.band_lag_spread / TARGET_SR, 3),
             "consecutive_tolerance_ms": round(
@@ -675,11 +878,15 @@ class PositionTracker(threading.Thread):
                 observed_center = live_center + 0.5 * (
                     consensus.offset + previous_offset)
                 self._clock.add_anchor(live_center, observed_center)
-                song_pos = self._clock.position_at(now)
+                self._rejected_cycles = 0
+                song_pos = self._clock.position_at(capture_end)
+                position_rate = self._clock.rate
                 drift_ppm = self._clock.drift_ppm()
                 anchor_count = self._clock.n_anchors()
 
         if not confirmed:
+            if reason == "consecutive_disagreement":
+                self._clear_consecutive(generation, rejected=True)
             self._emit_diagnostic(
                 track_name, diagnostic_status, reason, **diagnostic_fields)
             return
@@ -696,6 +903,7 @@ class PositionTracker(threading.Thread):
             "confidence": round(consensus.ratio, 3),
             "correlation_peak": round(consensus.strength, 4),
             "correlation_bands": consensus.bands,
+            "correlation_channels": channels,
             "band_lag_spread_ms": round(
                 1000.0 * consensus.band_lag_spread / TARGET_SR, 3),
             "temporal_slices": consensus.consensus_slices,
@@ -704,5 +912,6 @@ class PositionTracker(threading.Thread):
             "consecutive_delta_ms": round(
                 1000.0 * consecutive_delta, 3),
             "drift_ppm": round(drift_ppm, 2),
+            "position_rate": round(position_rate, 9),
             "anchors": anchor_count,
         })

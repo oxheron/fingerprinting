@@ -195,7 +195,8 @@ class Recognizer(threading.Thread):
     def _emit(self, event):
         """Publish an event, stamped with the capture timestamp of the last
         audio block consumed."""
-        event["audio_ms"] = self.last_audio_ms
+        event["audio_ms"] = (None if self.last_audio_ms is None else
+                             int(round(self.last_audio_ms)))
         self.publish(event)
 
     def run(self):
@@ -333,9 +334,11 @@ class Recognizer(threading.Thread):
         # fingerprint position are still reported normally.
         precise_tracking_available = False
         if self.tracker is not None:
+            capture_time = (None if self.last_audio_ms is None else
+                            float(self.last_audio_ms) / 1000.0)
             precise_tracking_available = self.tracker.set_lock(
                 name, self.skew.offset(now), rate=self.skew.rate(),
-                at_time=now)
+                at_time=now, capture_time=capture_time)
 
         self._emit({
             "event": "locked",
@@ -388,10 +391,13 @@ class Recognizer(threading.Thread):
                         (self.skew.rate() - 1.0) * 1e6, 2),
                 })
                 if self.tracker is not None:
+                    capture_time = (None if self.last_audio_ms is None else
+                                    float(self.last_audio_ms) / 1000.0)
                     self.tracker.set_lock(self.track_name,
                                           self.skew.offset(now),
                                           rate=self.skew.rate(),
-                                          at_time=now)
+                                          at_time=now,
+                                          capture_time=capture_time)
             else:
                 # A room-recorded window often still has several hashes from
                 # the locked track, but acoustic jitter puts them outside the

@@ -18,10 +18,11 @@
 #     "conformer",
 # ]
 # ///
-# The environment markers keep Intel macs (the one platform recent torch,
-# numba/llvmlite and demucs/sphn wheels dropped) on the last releases that
-# still ship prebuilt wheels, so nothing is ever compiled from source; all
-# other platforms get the latest versions (see pyproject.toml for details).
+# The environment markers keep Intel macs (the one platform recent native
+# torch, numba/llvmlite and demucs/sphn dependencies dropped) on releases
+# whose native dependencies still ship prebuilt wheels. Demucs 4.0.x itself
+# is pure Python; other platforms get the latest versions (see pyproject.toml
+# for details).
 # Fingerprinting uses the repository's pinned audfprint submodule plus the
 # shared harmonic-v1 analyzer.  It deliberately avoids audfprint2, whose
 # numpy requirement is incompatible with the Intel-mac torch wheel.
@@ -111,7 +112,7 @@ from fingerprint_core.profile import (
     audfprint_params as _shared_audfprint_params,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 # Where the default checkpoint is fetched from when --model is not given.
 # Publishing a new model means uploading model.pt + thresholds.json to a
@@ -1105,6 +1106,8 @@ def main(argv=None):
         description="Transcribe a FLAC library to drum MIDI (into <root>/midi) "
                     "and build SQLite + audfprint databases.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--version", action="version",
+                        version=f"%(prog)s {__version__}")
     parser.add_argument("root", help="Directory to scan recursively for .flac files")
     parser.add_argument("-o", "--output", "--db", dest="db",
                         default="drumlibrary.db",

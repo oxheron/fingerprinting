@@ -105,7 +105,8 @@ def main(argv=None):
             if (args.diagnose_audio and isinstance(source, LiveSource) and
                     time.monotonic() >= next_audio_diagnostic):
                 event = {"event": "audio_level",
-                         "audio_ms": source.last_audio_ms}
+                         "audio_ms": (None if source.last_audio_ms is None
+                                      else int(round(source.last_audio_ms)))}
                 event.update(source.diagnostics())
                 publish(event)
                 next_audio_diagnostic = time.monotonic() + 1.0

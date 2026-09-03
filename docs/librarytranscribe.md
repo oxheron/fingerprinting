@@ -12,7 +12,7 @@ only packages the inference tool and hosts the released checkpoints.
 ## Install and run
 
 ```sh
-pipx install https://github.com/oxheron/librarytranscribe/releases/download/v0.3.0/librarytranscribe-0.3.0-py3-none-any.whl
+pipx install https://github.com/oxheron/librarytranscribe/releases/download/v0.4.0/librarytranscribe-0.4.0-py3-none-any.whl
 librarytranscribe /music/files
 ```
 
@@ -115,8 +115,10 @@ requires NumPy 1.x.
 
 Both the wheel metadata and the inline `uv run` dependency list keep Intel
 macOS on the last compatible binary-wheel releases of Torch, torchaudio,
-NumPy, Numba, and Demucs. Use Python 3.10–3.12 on Intel Macs. Apple Silicon
-uses the normal current-package path and does not need Rosetta.
+NumPy, Numba, and llvmlite. Demucs 4.0.x is pure Python and installs from its
+source archive without compiling native code. Use Python 3.10–3.12 on Intel
+Macs. Apple Silicon uses the normal current-package path and does not need
+Rosetta.
 
 ## Cutting a release
 
@@ -129,8 +131,18 @@ uses the normal current-package path and does not need Rosetta.
    python -m unittest discover -s tests -v
    ```
 
-2. Build the complete release asset set. The checkpoint and calibrated
-   thresholds come from the same drumtranscribe training run:
+2. Build and validate the wheel while the model is still pending:
+
+   ```sh
+   python scripts/build_librarytranscribe_release.py --wheel-only
+   ```
+
+   This writes the wheel under `dist/librarytranscribe-v<version>/`. Repeating
+   this command is safe when the wheel is byte-for-byte identical.
+
+3. Once the model is ready, complete the release asset set. The checkpoint
+   and calibrated thresholds must come from the same drumtranscribe training
+   run:
 
    ```sh
    python scripts/build_librarytranscribe_release.py \
@@ -138,20 +150,21 @@ uses the normal current-package path and does not need Rosetta.
        <drumtranscribe>/runs/full_current/thresholds.json
    ```
 
-   This runs `uv build`, strips training-only checkpoint data, and writes one
+   This reruns and validates the reproducible wheel, preserves the identical
+   staged copy, strips training-only checkpoint data, and leaves one
    versioned directory under `dist/` containing exactly:
 
    - `model.pt` (the stripped checkpoint)
    - `thresholds.json`
    - `librarytranscribe-<version>-py3-none-any.whl`
 
-3. Create a GitHub release on `oxheron/librarytranscribe` tagged
+4. Create a GitHub release on `oxheron/librarytranscribe` tagged
    `v<version>` and upload those three files.
 
    The asset names `model.pt` / `thresholds.json` and the `v<version>` tag
    must match, because the tool's `DEFAULT_MODEL_URL` is built from them.
 
-4. Sanity check in a fresh venv or on a clean machine:
+5. Sanity check in a fresh venv or on a clean machine:
 
    ```sh
    pipx install <wheel url>

@@ -9,12 +9,13 @@ from unittest import mock
 import numpy as np
 
 from drumsync.capture import (BLOCK, TARGET_SR, Fanout, LiveSource,
-                              _TimedBlockAssembler,
+                              _StreamingResampler, _TimedBlockAssembler,
                               _ring_capture_interval)
 from drumsync.filtering import (FINGERPRINT_FILTER_PROFILE,
                                 DrumRobustAnalyzer, harmonic_emphasis)
 from drumsync.position import (ClockDriftEstimator, PositionTracker,
                                MultibandPeak, SliceEstimate,
+                               dual_channel_gcc_phat_metrics,
                                gcc_phat_metrics,
                                multiband_gcc_phat_metrics,
                                temporal_consensus)
@@ -72,8 +73,37 @@ class CaptureTimingTests(unittest.TestCase):
         self.assertAlmostEqual(100.0, first_t, places=7)
         self.assertAlmostEqual(100.0 + BLOCK / float(TARGET_SR),
                                second_t, places=7)
-        self.assertEqual(round(1000.0 * BLOCK / TARGET_SR),
-                         second_ms - first_ms)
+        self.assertAlmostEqual(1000.0 * BLOCK / TARGET_SR,
+                               second_ms - first_ms, places=5)
+
+    def test_streaming_resampler_matches_one_shot_across_chunk_boundaries(self):
+        from scipy.signal import resample_poly
+
+        rng = np.random.default_rng(31)
+        source = rng.normal(size=48000).astype(np.float32)
+        resampler = _StreamingResampler(48000, TARGET_SR)
+        chunks = []
+        indices = []
+        cursor = 0
+        sizes = (137, 480, 911, 53, 2048)
+        for index in range(1000):
+            if cursor >= len(source):
+                break
+            size = sizes[index % len(sizes)]
+            output, output_indices = resampler.feed(
+                source[cursor:cursor + size])
+            chunks.append(output)
+            indices.append(output_indices)
+            cursor += size
+
+        streamed = np.concatenate(chunks)
+        streamed_indices = np.concatenate(indices)
+        expected = resample_poly(source, 147, 640)
+        self.assertTrue(np.array_equal(
+            streamed_indices, np.arange(len(streamed))))
+        self.assertLess(len(expected) - len(streamed), 12)
+        np.testing.assert_allclose(
+            streamed, expected[:len(streamed)], atol=2e-6, rtol=2e-6)
 
     def test_portaudio_clock_mapping_ignores_callback_jitter(self):
         source = LiveSource(RecordingFanout())
@@ -124,6 +154,8 @@ class MatchingTests(unittest.TestCase):
         self.assertFalse(events[0]["precise_tracking_available"])
         self.assertEqual(123456, events[0]["audio_ms"])
         self.assertEqual("locked", recognizer.state)
+        self.assertAlmostEqual(
+            123.456, tracker.set_lock.call_args.kwargs["capture_time"])
 
     def test_gcc_peak_has_correct_fractional_lag_and_separation(self):
         rng = np.random.default_rng(8)
@@ -166,6 +198,33 @@ class MatchingTests(unittest.TestCase):
         self.assertFalse(peak.at_edge)
         self.assertGreaterEqual(peak.bands, 3)
         self.assertAlmostEqual(-correct_start, peak.lag, delta=0.1)
+
+    def test_dual_channel_gcc_uses_agreeing_raw_and_harmonic_estimates(self):
+        rng = np.random.default_rng(23)
+        n, margin, start = 4096, 700, 900
+        ref = rng.normal(size=n + 2 * margin).astype(np.float32)
+        live = ref[start:start + n]
+
+        peak = dual_channel_gcc_phat_metrics(
+            live, ref, live, ref, -2 * margin, 0,
+            exclusion_samples=40, edge_samples=5)
+
+        self.assertFalse(peak.at_edge)
+        self.assertEqual("raw+harmonic", peak.channel)
+        self.assertAlmostEqual(-start, peak.lag, delta=0.1)
+
+    def test_dual_channel_gcc_rejects_similarly_strong_disagreement(self):
+        raw = MultibandPeak(-200.0, 0.2, 2.4, False, 3, 2.0)
+        harmonic = MultibandPeak(-500.0, 0.2, 2.2, False, 3, 2.0)
+        empty = np.zeros(1000, np.float32)
+        with mock.patch(
+                "drumsync.position.multiband_gcc_phat_metrics",
+                side_effect=[raw, harmonic]):
+            peak = dual_channel_gcc_phat_metrics(
+                empty, empty, empty, empty, -600, 0)
+
+        self.assertTrue(peak.at_edge)
+        self.assertEqual("none", peak.channel)
 
     def test_temporal_consensus_accepts_two_nearby_slices(self):
         peak = MultibandPeak(-100.0, 0.2, 3.0, False, 3, 2.0)
@@ -248,12 +307,14 @@ class DriftTests(unittest.TestCase):
         tracker = PositionTracker(queue.Queue(), events.append)
         tracker._ref_audio = ref
         tracker._ref_name = "test.wav"
-        # Stream [1000,1001] is reference [10,11], while the coarse prior is
-        # deliberately 50 ms late so correlation has something to correct.
-        tracker._clock.reset(offset=-989.95, at_time=1000.0)
+        # The nominal DSP stream [1000,1001] and physical capture interval
+        # [500,501] both contain reference [10,11]. The precise clock is keyed
+        # to the physical interval and its coarse prior is deliberately 50 ms
+        # late so correlation has something to correct.
+        tracker._clock.reset(offset=-489.95, at_time=500.0)
         tracker._buf = live
         tracker._buf_t0 = 1000.0
-        tracker.last_audio_ms = 1001000
+        tracker.last_audio_ms = 501000
         tracker._correlate(1001.0)
 
         self.assertEqual("precise_diagnostic", events[0]["event"])
@@ -265,7 +326,7 @@ class DriftTests(unittest.TestCase):
         # confirms the pending candidate and is allowed to move the clock.
         tracker._buf = ref[int(10.5 * TARGET_SR):int(11.5 * TARGET_SR)].copy()
         tracker._buf_t0 = 1000.5
-        tracker.last_audio_ms = 1001500
+        tracker.last_audio_ms = 501500
         tracker._correlate(1001.5)
 
         diagnostics = [event for event in events
@@ -277,7 +338,30 @@ class DriftTests(unittest.TestCase):
         self.assertEqual(1, len(tracking))
         self.assertAlmostEqual(11.5, tracking[0]["position"], delta=0.001)
         self.assertEqual(1, tracking[0]["anchors"])
+        self.assertIn("position_rate", tracking[0])
         json.dumps(events)  # The service publishes these dictionaries directly.
+
+    def test_precise_prior_is_translated_to_physical_capture_clock(self):
+        clock_time, offset = PositionTracker._physical_prior(
+            rough_offset=-990.0,
+            stream_time=1000.0,
+            capture_time=500.0)
+        clock = ClockDriftEstimator()
+        clock.reset(offset, at_time=clock_time)
+
+        self.assertEqual(500.0, clock_time)
+        self.assertAlmostEqual(10.0, clock.position_at(500.0))
+
+    def test_precise_search_margin_narrows_and_rewidens(self):
+        tracker = PositionTracker(queue.Queue(), lambda event: None)
+        self.assertEqual(tracker.acquire_margin_samples,
+                         tracker._margin_samples())
+        tracker._clock.add_anchor(100.0, 10.0)
+        self.assertEqual(tracker.track_margin_samples,
+                         tracker._margin_samples())
+        tracker._rejected_cycles = 1
+        self.assertEqual(tracker.acquire_margin_samples,
+                         tracker._margin_samples())
 
     def test_consecutive_confirmation_rejects_a_jump(self):
         tracker = PositionTracker(queue.Queue(), lambda event: None)
@@ -293,12 +377,17 @@ class DriftTests(unittest.TestCase):
     def test_set_lock_reports_reference_load_success(self):
         tracker = PositionTracker(queue.Queue(), lambda event: None)
         reference = np.zeros(5 * TARGET_SR, np.float32)
+        harmonic = np.ones_like(reference)
         with mock.patch("drumsync.position._load_reference",
-                        return_value=reference):
+                        return_value=reference), mock.patch(
+                            "drumsync.position.harmonic_emphasis",
+                            return_value=harmonic):
             loaded = tracker.set_lock("Artist/Album/Song.afpt", 3.0)
+            tracker._harmonic_thread.join(timeout=1.0)
 
         self.assertTrue(loaded)
         self.assertIs(reference, tracker._ref_audio)
+        self.assertIs(harmonic, tracker._ref_harmonic)
 
     def test_set_lock_reports_reference_load_failure_without_losing_lock(self):
         tracker = PositionTracker(queue.Queue(), lambda event: None)

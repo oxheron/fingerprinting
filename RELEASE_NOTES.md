@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## v0.4.0
 
 - Combine LibraryTranscribe and DrumSync in one shallow repository while
   retaining audfprint as the pinned `oxheron/audfprint` submodule.
@@ -10,6 +10,8 @@
   buildable LibraryTranscribe wheel.
 - Add a release builder that emits the wheel, stripped `model.pt`, and
   `thresholds.json` as one version-matched asset set.
+- Support staging and validating the release wheel before the matching model
+  is ready, then completing the same release directory later.
 - Remove the obsolete bdmusic-specific PowerShell/precompute pipeline and
   replace its remaining documentation examples with generic library paths.
 

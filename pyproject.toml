@@ -9,9 +9,9 @@ description = "Transcribe a FLAC library to drum MIDI and build audfprint finger
 readme = "docs/librarytranscribe.md"
 license-files = ["LICENSE-audfprint", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.10"
-# On Intel macOS (darwin/x86_64) several packages stopped publishing wheels
-# but still publish sdists, so an unconstrained resolve silently builds them
-# from source (llvmlite needs a full LLVM toolchain and the local builds
+# On Intel macOS (darwin/x86_64) several native packages stopped publishing
+# wheels but still publish sdists, so an unconstrained resolve silently tries
+# to compile them (llvmlite needs a full LLVM toolchain and the local builds
 # crash). The markers below cap those packages at the last release with an
 # Intel-mac wheel; every other platform (Windows, Linux, Apple Silicon) gets
 # the latest versions. Last-wheel versions: torch/torchaudio 2.2.2 (cp312 max,
@@ -20,8 +20,9 @@ requires-python = ">=3.10"
 # demucs >= 4.1 replaced torchaudio with sphn for audio I/O (we use neither —
 # audio is read with librosa/soundfile), so torch is the only GPU-flavored
 # package on Linux/ROCm and Windows. sphn has no Intel-mac wheel, so Intel
-# macs stay on demucs 4.0.x, whose torchaudio dep installs (wheel exists) but
-# is never used, and everything runs on CPU there anyway.
+# macs stay on demucs 4.0.x. Demucs itself is a pure-Python sdist; its native
+# torchaudio dependency installs from a wheel but is never used, and
+# everything runs on CPU there anyway.
 #
 # The pinned audfprint fork and fingerprint_core are included in this wheel.
 # Do not add audfprint2 as a dependency: its numpy>=2.3 requirement cannot
