@@ -1,3 +1,4 @@
+import io
 import json
 import queue
 import tempfile
@@ -20,8 +21,10 @@ from drumsync.position import (ClockDriftEstimator, PositionTracker,
                                multiband_gcc_phat_metrics,
                                temporal_consensus)
 from drumsync.recognize import (Recognizer, SkewEstimator,
-                                distinct_runner_up_count)
+                                distinct_runner_up_count, load_hash_table)
 from drumsync.pathmap import PathRemap, infer_strip, resolved_count
+from drumsync.service import (DrumSyncService, RecognitionSession,
+                              _argument_parser)
 
 
 class RecordingFanout(object):
@@ -121,6 +124,159 @@ class CaptureTimingTests(unittest.TestCase):
         self.assertAlmostEqual(0.1, duration)
         self.assertAlmostEqual(199.9, start)
         self.assertAlmostEqual(200.0, start + duration)
+
+
+class ServiceLifecycleTests(unittest.TestCase):
+    @staticmethod
+    def _args():
+        return _argument_parser().parse_args(
+            ["--dbase", "test.pklz", "--ring"])
+
+    def test_session_stops_and_joins_source_before_consumers(self):
+        calls = []
+
+        class FakeRecognizer:
+            def __init__(self, *args, **kwargs):
+                self.ht = kwargs["ht"]
+                self.cache = kwargs["hashdict_cache"]
+
+            def start(self):
+                calls.append("recognizer-start")
+
+            def stop(self):
+                calls.append("recognizer-stop")
+
+            def join(self):
+                calls.append("recognizer-join")
+
+        class FakeTracker:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                calls.append("tracker-start")
+
+            def stop(self):
+                calls.append("tracker-stop")
+
+            def join(self):
+                calls.append("tracker-join")
+
+            def join_background(self):
+                calls.append("tracker-background-join")
+
+        class FakeSource:
+            def start(self):
+                calls.append("source-start")
+
+            def stop(self):
+                calls.append("source-stop")
+
+            def join(self):
+                calls.append("source-join")
+
+            def close(self):
+                calls.append("source-close")
+
+        table = object()
+        cache = {}
+        with mock.patch("drumsync.service.Recognizer", FakeRecognizer), \
+                mock.patch("drumsync.service.PositionTracker", FakeTracker):
+            session = RecognitionSession(
+                7, self._args(), table, cache, PathRemap(),
+                source_factory=lambda args, fanout: FakeSource())
+            session.start()
+            calls.clear()
+            session.stop()
+
+        self.assertIs(table, session.recognizer.ht)
+        self.assertIs(cache, session.recognizer.cache)
+        self.assertEqual([
+            "source-stop", "source-join",
+            "recognizer-stop", "tracker-stop",
+            "recognizer-join", "tracker-join",
+            "tracker-background-join", "source-close",
+        ], calls)
+
+    def test_process_reuses_database_but_recreates_every_session_object(self):
+        events = []
+        table = SimpleNamespace(names=[])
+        made = []
+
+        class FakeSession:
+            def __init__(self, session_id, args, ht, cache, remap, **kwargs):
+                self.session_id = session_id
+                self.ht = ht
+                self.cache = cache
+                self.started = False
+                self.stopped = False
+                made.append(self)
+
+            def start(self):
+                self.started = True
+
+            def stop(self):
+                self.stopped = True
+
+        commands = io.StringIO(
+            '{"command":"start","session":1}\n'
+            '{"command":"pause","session":1}\n'
+            '{"command":"start","session":2}\n'
+            '{"command":"shutdown"}\n')
+        with mock.patch("drumsync.service.load_hash_table",
+                        return_value=table) as load, mock.patch(
+                            "drumsync.service.RecognitionSession",
+                            FakeSession):
+            service = DrumSyncService(self._args(), event_publish=events.append)
+            result = service.run(commands)
+
+        self.assertEqual(0, result)
+        load.assert_called_once_with("test.pklz")
+        self.assertEqual([
+            {"event": "ready"},
+            {"event": "started", "session": 1},
+            {"event": "paused", "session": 1},
+            {"event": "started", "session": 2},
+        ], events)
+        self.assertEqual(2, len(made))
+        self.assertIsNot(made[0], made[1])
+        self.assertTrue(made[0].stopped)
+        self.assertTrue(made[1].stopped)
+        self.assertIs(table, made[0].ht)
+        self.assertIs(table, made[1].ht)
+        self.assertIs(made[0].cache, made[1].cache)
+
+    def test_invalid_commands_do_not_end_the_control_loop(self):
+        events = []
+        table = SimpleNamespace(names=[])
+        service = DrumSyncService(
+            self._args(), event_publish=events.append, database=table)
+
+        self.assertTrue(service.handle_line("not json"))
+        self.assertTrue(service.handle_line('{"command":"start"}'))
+        self.assertTrue(service.handle_line('{"command":"wat"}'))
+        self.assertFalse(service.handle_line('{"command":"shutdown"}'))
+
+        self.assertEqual(["error", "error", "error"],
+                         [event["event"] for event in events])
+
+    def test_database_loader_keeps_upstream_text_off_stdout(self):
+        table = SimpleNamespace(
+            params={"filter_profile": FINGERPRINT_FILTER_PROFILE},
+            names=["one"], counts=np.array([3]))
+
+        def noisy_loader(path):
+            print("upstream load message")
+            return table
+
+        stdout = io.StringIO()
+        with mock.patch("drumsync.recognize.hash_table.HashTable",
+                        side_effect=noisy_loader), mock.patch(
+                            "sys.stdout", stdout):
+            loaded = load_hash_table("test.pklz")
+
+        self.assertIs(table, loaded)
+        self.assertEqual("", stdout.getvalue())
 
 
 class MatchingTests(unittest.TestCase):

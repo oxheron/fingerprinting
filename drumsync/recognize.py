@@ -18,7 +18,9 @@
 # unwrapping for the hash table's 2^maxtimebits frame clock.
 
 import collections
+import contextlib
 import os
+import sys
 import threading
 
 import numpy as np
@@ -44,6 +46,38 @@ from .position import ClockDriftEstimator  # noqa: E402
 
 HOP_DUR = 256.0 / TARGET_SR  # seconds per analysis frame (~23.2 ms)
 audfprint_match = load_audfprint_match()
+
+
+def _log(message):
+    """Keep human diagnostics off the JSON-lines stdout protocol."""
+    print(message, file=sys.stderr, flush=True)
+
+
+def validate_hash_table(ht):
+    """Reject a database built with an incompatible fingerprint profile."""
+    stored_profile = ht.params.get("filter_profile")
+    if stored_profile is None:
+        _log("recognizer: WARNING: database has no filter-profile marker; "
+             "compatibility cannot be verified")
+    elif stored_profile != FINGERPRINT_FILTER_PROFILE:
+        raise ValueError(
+            "database filter profile %r does not match recognizer profile %r"
+            % (stored_profile, FINGERPRINT_FILTER_PROFILE))
+
+
+def load_hash_table(dbase):
+    """Load and validate the process-owned audfprint table once."""
+    _log("recognizer: loading database %s ..." % dbase)
+    # Upstream audfprint reports load statistics with a plain print(). During
+    # process startup no worker threads exist, so redirecting that call is safe
+    # and keeps stdout a strict JSON-lines event stream.
+    with contextlib.redirect_stdout(sys.stderr):
+        ht = hash_table.HashTable(dbase)
+    validate_hash_table(ht)
+    _log("recognizer: %d tracks, %d hashes in memory" %
+         (sum(name is not None for name in ht.names),
+          int(np.sum(ht.counts))))
+    return ht
 
 
 def distinct_runner_up_count(results):
@@ -126,7 +160,7 @@ class Recognizer(threading.Thread):
                  lock_min_hashes=12, lock_min_margin=5,
                  follow_min_ratio=0.10, follow_min_hashes=5,
                  max_strikes=3, density=AUDFPRINT_DENSITY,
-                 fanout=AUDFPRINT_FANOUT):
+                 fanout=AUDFPRINT_FANOUT, ht=None, hashdict_cache=None):
         threading.Thread.__init__(self, daemon=True, name="recognizer")
         self.q = audio_queue
         self.publish = publish
@@ -142,24 +176,14 @@ class Recognizer(threading.Thread):
         self.follow_min_hashes = follow_min_hashes
         self.max_strikes = max_strikes
 
-        print("recognizer: loading database %s ..." % dbase)
-        self.ht = hash_table.HashTable(dbase)
-        stored_profile = self.ht.params.get("filter_profile")
-        if stored_profile is None:
-            print("recognizer: WARNING: database has no filter-profile "
-                  "marker; compatibility cannot be verified")
-        elif stored_profile != FINGERPRINT_FILTER_PROFILE:
-            raise ValueError(
-                "database filter profile %r does not match recognizer "
-                "profile %r" %
-                (stored_profile, FINGERPRINT_FILTER_PROFILE))
-        print("recognizer: %d tracks, %d hashes in memory" %
-              (sum(n is not None for n in self.ht.names),
-               int(np.sum(self.ht.counts))))
+        # A standalone Recognizer may still load a path for backwards
+        # compatibility. The service injects its process-owned table so every
+        # disposable session skips this expensive load.
+        self.ht = load_hash_table(dbase) if ht is None else ht
         self.analyzer = DrumRobustAnalyzer(density=density)
         self.analyzer.maxpairsperpeak = fanout
-        print("recognizer: fingerprint filter profile %s" %
-              self.analyzer.filter_profile)
+        _log("recognizer: fingerprint filter profile %s" %
+             self.analyzer.filter_profile)
         self.matcher = audfprint_match.Matcher()
         # Room/speaker capture introduces enough landmark timing jitter that
         # audfprint's narrow default (+/-1 frame) fragments a real match into
@@ -173,8 +197,10 @@ class Recognizer(threading.Thread):
         self.wrap_frames = 1 << self.ht.maxtimebits
         self.hashmask = (1 << self.ht.hashbits) - 1
         self.skew = SkewEstimator(self.wrap_frames * HOP_DUR)
-        # Per-track hash dicts built from the DB on lock, cached by track id.
-        self._hashdict_cache = {}
+        # Per-track hash dicts contain no session state and may be shared by
+        # every recognizer created around the same immutable hash table.
+        self._hashdict_cache = (hashdict_cache if hashdict_cache is not None
+                                else {})
 
         # Rolling audio buffer
         self._buf = np.zeros(0, np.float32)
@@ -206,6 +232,9 @@ class Recognizer(threading.Thread):
             except Exception:
                 continue
             self._ingest(t, block, t_audio)
+
+    def stop(self):
+        self.stop_flag.set()
 
     def _ingest(self, t, block, t_audio):
         self.last_audio_ms = t_audio

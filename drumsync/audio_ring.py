@@ -79,8 +79,16 @@ class AudioRing:
         return _monotonic_ms() - t_ms
 
     def close(self):
+        if getattr(self, "_mm", None) is None:
+            return
+        # numpy keeps an exported view of the mmap; release it before closing
+        # the mapping so a disposable RingSource does not leak one mapping per
+        # recognition session.
+        del self._ring
         self._mm.close()
         os.close(self._fd)
+        self._mm = None
+        self._fd = None
 
 
 class WavRing:
@@ -124,3 +132,6 @@ class WavRing:
 
     def advance(self, seconds):
         self._pos += int(seconds * self.sample_rate)
+
+    def close(self):
+        pass

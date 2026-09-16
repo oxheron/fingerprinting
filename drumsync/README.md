@@ -27,6 +27,22 @@ From the repository root:
     python3 -m drumsync.service --dbase /music/files/audfprint.pklz --ring \
         --audio-root /music/files
 
+The process loads the database and path mapping once, publishes
+`{"event":"ready"}`, and then waits for JSON-line commands on stdin. Starting
+and pausing recognition does not restart Python:
+
+    {"command":"start","session":1}
+    {"command":"pause","session":1}
+    {"command":"start","session":2}
+    {"command":"shutdown"}
+
+The controller must terminate the subprocess only on application shutdown.
+For each line written to the child stdin it must append a newline and flush.
+A successful start/pause is acknowledged as `started`/`paused` with the
+same integer `session`. Each start creates clean capture, queue, recognition,
+and position-tracking objects; only the immutable audfprint table and derived
+per-track hash-dictionary cache survive a pause.
+
 Flags: `--device` (sounddevice input index/name), `--ring`, `--simulate
 <file>`, `--speed <factor>`, `--diagnose-audio`, plus the audio-path remap
 flags below. List device indexes with `python3 -m sounddevice`. Direct mic
@@ -58,9 +74,10 @@ and coarse fingerprint tracking continue normally, but precise tracking is
 disabled for that lock. The `locked` event reports this through
 `precise_tracking_available`; consumers that play along should require it.
 
-Events stream as JSON lines on stdout: `searching`, `locked`, `tracking`,
-`follow_miss`, `lost`, `precise_diagnostic`, `precise_tracking`, `error`,
-`fatal`. See "JSON events" below.
+Events stream as JSON lines on stdout: `ready`, `started`, `paused`,
+`searching`, `locked`, `tracking`, `follow_miss`, `lost`,
+`precise_diagnostic`, `precise_tracking`, `error`, `fatal`. Human-readable
+diagnostics go to stderr. See "JSON events" below.
 
 `position` is THE number for the MIDI scheduler: the song time of the newest
 audio, reported on `tracking` and refined by validated waveform correlation
@@ -74,23 +91,24 @@ time; see EVENTS.md.
 | capture.py    | one source (live mic / shared-memory ring / file sim) -> mono float32 blocks @ 11025 Hz, each stamped with a physical capture time, fanned out to N consumer queues; ring-rate conversion uses a phase-continuous streaming FIR (slow consumers drop oldest, capture never stalls) |
 | audio_ring.py | read-only reader of the C++ app's shared-memory audio ring (`/tmp/audio` on macOS, `/dev/shm/audio` on Linux); lock-free via a single atomic u64 state word; `WavRing` test double backed by a WAV file |
 | filtering.py  | shared `harmonic-v1` soft harmonic/percussive filter and `DrumRobustAnalyzer`; use this analyzer for both database construction and live queries |
-| recognize.py  | DB in memory; SEARCHING (full `match_hashes` over the whole DB) -> LOCKED (verify against ONLY the locked track's hash dict at the expected offset, cheap) -> re-search after N strikes; distinct-track confidence margin; bounded affine clock model with hash-time wrap unwrapping |
+| recognize.py  | accepts the process-owned DB; SEARCHING (full `match_hashes` over the whole DB) -> LOCKED (verify against ONLY the locked track's hash dict at the expected offset, cheap) -> re-search after N strikes; distinct-track confidence margin; bounded affine clock model with hash-time wrap unwrapping |
 | position.py   | once locked, combines raw and harmonic-emphasized multiband GCC-PHAT across three temporal slices, narrows its lag search after acquisition, requires a nearby estimate from the preceding cycle, fits position directly against the physical capture clock, and publishes diagnostics plus accepted `precise_tracking` events |
 | pathmap.py    | `PathRemap`: turns a DB-stored track name (an absolute `.afpt` path from the build machine) into a local audio file under `--audio-root`; `infer_strip` finds how many leading components to drop by scoring the locally available audio subset |
-| service.py    | wires a source -> `Fanout` -> `Recognizer` + `PositionTracker`, publishes JSON lines on stdout |
+| service.py    | owns the database/path mapping/cache for the process lifetime; handles stdin commands and creates or destroys a fresh source -> `Fanout` -> `Recognizer` + `PositionTracker` session |
 
 ## JSON events
 
-One JSON object per line on stdout. **Every** event carries `audio_ms`: the
-CLOCK_MONOTONIC-ms timestamp at the end of the newest captured block behind
-it (its real-world "when"). Ring mode derives it from the ring writer's clock;
-mic mode maps PortAudio's ADC clock onto CLOCK_MONOTONIC. It is null only
-before any audio has been processed. Recognizer states: `searching` (no lock)
-alternates with `tracking` (locked, verifying); `locked`/`lost` mark the
-transitions.
+One JSON object per line on stdout. Audio-derived events carry `audio_ms`:
+the CLOCK_MONOTONIC-ms timestamp at the end of the newest captured block
+behind them (their real-world "when"). The process-control events
+`ready`, `started`, and `paused` are not audio-derived and instead carry a
+`session` where applicable.
 
-| event         | when | fields (besides `event`, `audio_ms`) |
+| event         | when | additional fields |
 |---------------|------|-------------------------------|
+| `ready`       | database and path mapping are initialized; no session is active | none |
+| `started`     | a fresh session has started successfully | `session` |
+| `paused`      | capture and all session workers have stopped and joined | `session` |
 | `audio_level` | once per second with `--diagnose-audio` in live-mic mode | `device`, `input_samplerate`, `received_seconds`, `rms`, `peak`, `status` |
 | `searching`   | each search cycle with no strong hit | `query_hashes` |
 | `locked`      | a track is first identified | `track_id`, `track` (display name), `audio` (resolved local audio path), `match_hashes`, `query_hashes`, `position` (est. song seconds, may be null), `drift_ppm` |

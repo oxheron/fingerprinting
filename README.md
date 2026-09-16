@@ -38,7 +38,8 @@ capture modes, database path mapping, and its JSON protocol.
 # Build/update the library databases and drum MIDI.
 uv run librarytranscribe.py /music/files
 
-# Run the recognizer from this repository.
+# Run the persistent recognizer service from this repository. It publishes
+# ready after loading, then accepts start/pause/shutdown JSON lines on stdin.
 python -m drumsync.service --dbase /music/files/audfprint.pklz
 ```
 

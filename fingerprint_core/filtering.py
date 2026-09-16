@@ -88,6 +88,11 @@ class DrumRobustAnalyzer(audfprint_analyze.Analyzer):
 
     def find_peaks_preprocessed(self, samples, sample_rate):
         """Analyze samples that have already passed through this profile."""
+        # Upstream emits a plain-text warning to stdout for all-zero input.
+        # Silence has no peaks, and returning directly preserves the service's
+        # machine-readable stdout protocol.
+        if not len(samples) or not np.any(samples):
+            return []
         return super().find_peaks(samples, sample_rate)
 
     def find_peaks(self, samples, sample_rate):

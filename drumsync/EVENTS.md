@@ -1,14 +1,47 @@
 # drumsync JSON events reference
 
-`python3 -m drumsync.service ...` prints **one JSON object per line** on
-stdout. This is the complete set of events and their fields.
+`python3 -m drumsync.service ...` accepts **one JSON command per line** on
+stdin and prints **one JSON event per line** on stdout. Human diagnostics are
+written to stderr, so every non-empty stdout line is machine-readable JSON.
 
-## Fields on every event
+## Process and session lifecycle
+
+The service loads the audfprint database and initializes path remapping once,
+then publishes:
+
+```json
+{"event":"ready"}
+```
+
+It then accepts:
+
+```json
+{"command":"start","session":1}
+{"command":"pause","session":1}
+{"command":"shutdown"}
+```
+
+`session` must be an integer. A successful start publishes
+`{"event":"started","session":1}`. A successful pause first stops and joins
+the capture source, recognizer, position tracker, and background reference
+preprocessing, then publishes `{"event":"paused","session":1}`. The next
+start uses entirely fresh session objects and skips audio accumulated in the
+shared ring while paused. The loaded hash table, path mapping, and derived
+per-track hash-dictionary cache remain process-owned.
+
+`start` and `pause` are idempotent for the current state/session. A
+different session cannot replace an active one; pause it first. EOF on stdin
+and `shutdown` both cleanly stop any active session and exit.
+
+## Fields on audio-derived events
 
 | field      | type        | meaning |
 |------------|-------------|---------|
 | `event`    | string      | which event this is (see below). |
 | `audio_ms` | int \| null | CLOCK_MONOTONIC-ms timestamp at the end of the most recent audio block behind this event -- its real-world "when". Derived from PortAudio's ADC clock in mic mode and from the write-head stamp plus block distance in ring mode; `null` only before any audio has been processed. |
+
+The lifecycle events above have no `audio_ms`; `started` and `paused`
+carry their command's `session`.
 
 `position` (on `locked`/`tracking`/`precise_tracking`) is the song time in
 seconds of that newest audio -- the playhead at the instant `audio_ms` was

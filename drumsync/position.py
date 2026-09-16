@@ -1,5 +1,6 @@
 import collections
 import os
+import sys
 import threading
 
 import numpy as np
@@ -36,6 +37,10 @@ DEFAULT_CORRELATION_BANDS = (
     (900.0, 2600.0),
     (2200.0, 5000.0),
 )
+
+
+def _log(message):
+    print(message, file=sys.stderr, flush=True)
 
 
 CorrelationPeak = collections.namedtuple(
@@ -593,8 +598,8 @@ class PositionTracker(threading.Thread):
                     self._ref_audio = _load_reference(path)
                     self._ref_harmonic = None
                 except Exception as e:
-                    print("position: cannot load reference %s (-> %s): %r"
-                          % (track_name, path, e))
+                    _log("position: cannot load reference %s (-> %s): %r"
+                         % (track_name, path, e))
                     self._ref_audio = None
                     self._ref_harmonic = None
                     self._ref_name = None
@@ -609,9 +614,9 @@ class PositionTracker(threading.Thread):
                     rough_offset, at_time, capture_time)
                 self._clock.reset(
                     clock_offset, rate=rate, at_time=clock_time)
-                print("position: loaded reference (%d samples, %.1f s)"
-                      % (len(self._ref_audio),
-                         len(self._ref_audio) / float(TARGET_SR)))
+                _log("position: loaded reference (%d samples, %.1f s)"
+                     % (len(self._ref_audio),
+                        len(self._ref_audio) / float(TARGET_SR)))
                 # Whole-track harmonic preprocessing can take a few seconds.
                 # Raw precise tracking is immediately usable while a daemon
                 # prepares the independent harmonic channel in the background.
@@ -636,8 +641,8 @@ class PositionTracker(threading.Thread):
         try:
             harmonic = harmonic_emphasis(reference, TARGET_SR)
         except Exception as error:
-            print("position: cannot prepare harmonic reference %s: %r" %
-                  (track_name, error))
+            _log("position: cannot prepare harmonic reference %s: %r" %
+                 (track_name, error))
             return
         with self._lock:
             if (track_name == self._ref_name and
@@ -668,6 +673,23 @@ class PositionTracker(threading.Thread):
             except Exception:
                 continue
             self._ingest(t, block, t_audio)
+
+    def stop(self):
+        """Invalidate in-flight work and release session-owned references."""
+        self.stop_flag.set()
+        with self._lock:
+            self._generation += 1
+            self._ref_audio = None
+            self._ref_harmonic = None
+            self._ref_name = None
+            self._failed_ref_name = None
+            self._previous_candidate = None
+
+    def join_background(self):
+        """Wait for session-owned preprocessing after the tracker exits."""
+        thread = self._harmonic_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
 
     def _ingest(self, t, block, t_audio):
         self.last_audio_ms = t_audio

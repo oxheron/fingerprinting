@@ -11,6 +11,7 @@
 
 import math
 import queue
+import sys
 import threading
 import time
 
@@ -20,6 +21,10 @@ from fingerprint_core.profile import AUDFPRINT_SAMPLERATE
 
 TARGET_SR = AUDFPRINT_SAMPLERATE
 BLOCK = 1024  # samples per fan-out block at TARGET_SR (~93 ms)
+
+
+def _log(message):
+    print(message, file=sys.stderr, flush=True)
 
 
 class Fanout(object):
@@ -287,8 +292,8 @@ class LiveSource(object):
                 blocksize=2048, device=self.device, callback=self._cb_native)
             self._stream.start()
             self._set_stream_info(sd, TARGET_SR)
-            print("capture: device %r opened natively at %d Hz" %
-                  (self.input_device, TARGET_SR))
+            _log("capture: device %r opened natively at %d Hz" %
+                 (self.input_device, TARGET_SR))
         except Exception as native_error:
             # InputStream construction can succeed even when start() fails.
             # Release that partially-open stream before trying the fallback.
@@ -310,8 +315,8 @@ class LiveSource(object):
                     (self.device, TARGET_SR, native_error, in_sr,
                      fallback_error)) from fallback_error
             self._set_stream_info(sd, in_sr)
-            print("capture: device %r opened at 44100 Hz, decimating to %d Hz"
-                  % (self.input_device, TARGET_SR))
+            _log("capture: device %r opened at 44100 Hz, decimating to %d Hz"
+                 % (self.input_device, TARGET_SR))
 
     def _set_stream_info(self, sd, samplerate):
         """Record the concrete device selected by PortAudio for diagnostics."""
@@ -326,8 +331,18 @@ class LiveSource(object):
 
     def stop(self):
         if self._stream is not None:
-            self._stream.stop()
-            self._stream.close()
+            stream = self._stream
+            self._stream = None
+            try:
+                stream.stop()
+            finally:
+                stream.close()
+
+    def join(self):
+        """Live capture callbacks are stopped synchronously by stop()."""
+
+    def close(self):
+        self.stop()
 
     @staticmethod
     def _time_value(time_info, name):
@@ -410,11 +425,20 @@ class RingSource(object):
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="ring-source")
         self._thread.start()
-        print("capture: reading from shared-memory ring at %d Hz, "
-              "resampling to %d Hz" % (self.ring.sample_rate, TARGET_SR))
+        _log("capture: reading from shared-memory ring at %d Hz, "
+             "resampling to %d Hz" % (self.ring.sample_rate, TARGET_SR))
 
     def stop(self):
         self._stop.set()
+
+    def join(self):
+        if self._thread is not None:
+            self._thread.join()
+
+    def close(self):
+        close = getattr(self.ring, "close", None)
+        if close is not None:
+            close()
 
     def _run(self):
         in_sr = self.ring.sample_rate
@@ -489,12 +513,19 @@ class SimulatedSource(object):
     def stop(self):
         self.done.set()
 
+    def join(self):
+        if self._thread is not None:
+            self._thread.join()
+
+    def close(self):
+        pass
+
     def _run(self):
         import audio_read
         d, sr = audio_read.audio_read(self.filename, sr=TARGET_SR, channels=1)
         d = np.asarray(d, np.float32)
-        print("simulate: %s (%.1f s) at %gx" %
-              (self.filename, len(d) / float(TARGET_SR), self.speed))
+        _log("simulate: %s (%.1f s) at %gx" %
+             (self.filename, len(d) / float(TARGET_SR), self.speed))
         block_dur = BLOCK / float(TARGET_SR)
         next_wall = time.monotonic()
         capture_epoch = next_wall
@@ -515,4 +546,4 @@ class SimulatedSource(object):
             if delay > 0:
                 time.sleep(delay)
         self.done.set()
-        print("simulate: end of file")
+        _log("simulate: end of file")
