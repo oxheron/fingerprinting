@@ -5,8 +5,8 @@ LibraryTranscribe builds drum MIDI, SQLite metadata, and audfprint databases;
 DrumSync recognizes and follows those songs in real time for the C++ robot
 drummer application.
 
-Both applications use `fingerprint_core/` for the versioned `harmonic-v1`
-waveform filter and audfprint profile. `audfprint/` remains the pinned
+Both applications use `fingerprint_core/` for their audfprint settings and
+optional waveform filter. `audfprint/` remains the pinned
 `oxheron/audfprint` git submodule, with its upstream history intact.
 
 ## Layout
@@ -62,10 +62,10 @@ uv run librarytranscribe.py /music/files
 python -m drumsync.service --dbase /music/files/audfprint.pklz
 ```
 
-A database created by the current LibraryTranscribe records
-`filter_profile=harmonic-v1`. DrumSync checks that marker before matching.
-Unmarked legacy databases remain readable with a warning, but should be
-rebuilt to guarantee that their fingerprints use the same filter as queries.
+LibraryTranscribe fingerprints the full mix by default. Add
+`--fingerprint-filter harmonic-v1` to attenuate percussion during fingerprinting.
+DrumSync reads the profile from the database and uses it for live queries.
+It treats unmarked legacy databases as unfiltered and logs a warning.
 
 ## Releases
 

@@ -1,17 +1,10 @@
-"""Shared spectral preprocessing for drum-robust fingerprints.
-
-Database creation and live queries must use :class:`DrumRobustAnalyzer` so
-that audfprint sees the same transformed waveform on both sides.  The filter
-changes the input waveform, not audfprint's landmark or database formats.
-"""
+"""Shared fingerprint analyzers and optional spectral preprocessing."""
 
 import numpy as np
 from scipy import ndimage, signal
 
 from .audfprint_runtime import audfprint_analyze
-
-
-FINGERPRINT_FILTER_PROFILE = "harmonic-v1"
+from .profile import FINGERPRINT_FILTER_PROFILE, UNFILTERED_PROFILE
 
 _N_FFT = 512
 _HOP = 256
@@ -78,13 +71,13 @@ def harmonic_emphasis(samples, sample_rate):
     return np.asarray(reconstructed[:len(samples)], np.float32)
 
 
-class DrumRobustAnalyzer(audfprint_analyze.Analyzer):
-    """Audfprint Analyzer using the shared drum-robust filter profile."""
+class UnfilteredAnalyzer(audfprint_analyze.Analyzer):
+    """Analyze the original waveform and keep silence off protocol stdout."""
 
-    filter_profile = FINGERPRINT_FILTER_PROFILE
+    filter_profile = UNFILTERED_PROFILE
 
     def preprocess_samples(self, samples, sample_rate):
-        return harmonic_emphasis(samples, sample_rate)
+        return samples
 
     def find_peaks_preprocessed(self, samples, sample_rate):
         """Analyze samples that have already passed through this profile."""
@@ -98,6 +91,21 @@ class DrumRobustAnalyzer(audfprint_analyze.Analyzer):
     def find_peaks(self, samples, sample_rate):
         return self.find_peaks_preprocessed(
             self.preprocess_samples(samples, sample_rate), sample_rate)
+
+
+class DrumRobustAnalyzer(UnfilteredAnalyzer):
+    filter_profile = FINGERPRINT_FILTER_PROFILE
+
+    def preprocess_samples(self, samples, sample_rate):
+        return harmonic_emphasis(samples, sample_rate)
+
+
+def fingerprint_analyzer(filter_profile, density):
+    if filter_profile == UNFILTERED_PROFILE:
+        return UnfilteredAnalyzer(density=density)
+    if filter_profile == FINGERPRINT_FILTER_PROFILE:
+        return DrumRobustAnalyzer(density=density)
+    raise ValueError(f"Unknown fingerprint filter profile {filter_profile!r}")
 
 
 def samples_to_hashes(analyzer, samples, sample_rate, shifts=1):

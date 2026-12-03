@@ -103,7 +103,7 @@ time; see EVENTS.md.
 |---------------|-----|
 | capture.py    | one source (live mic / shared-memory ring / file sim) -> mono float32 blocks @ 11025 Hz, each stamped with a physical capture time, fanned out to N consumer queues; ring-rate conversion uses a phase-continuous streaming FIR (slow consumers drop oldest, capture never stalls) |
 | audio_ring.py | read-only reader of the C++ app's private shared-memory audio-ring file; lock-free via a single atomic u64 state word; `WavRing` test double backed by a WAV file |
-| filtering.py  | shared `harmonic-v1` soft harmonic/percussive filter and `DrumRobustAnalyzer`; use this analyzer for both database construction and live queries |
+| filtering.py  | exports the shared optional `harmonic-v1` soft harmonic/percussive filter |
 | recognize.py  | accepts the process-owned DB; SEARCHING (full `match_hashes` over the whole DB) -> LOCKED (verify against ONLY the locked track's hash dict at the expected offset, cheap) -> re-search after N strikes; distinct-track confidence margin; bounded affine clock model with hash-time wrap unwrapping |
 | position.py   | once locked, combines raw and harmonic-emphasized multiband GCC-PHAT across three temporal slices, narrows its lag search after acquisition, requires a nearby estimate from the preceding cycle, fits position directly against the physical capture clock, and publishes diagnostics plus accepted `precise_tracking` events |
 | pathmap.py    | `PathRemap`: turns a DB-stored track name (an absolute `.afpt` path from the build machine) into a local audio file under `--audio-root`; `infer_strip` finds how many leading components to drop by scoring the locally available audio subset |
@@ -163,23 +163,10 @@ Notes on the fields:
 
 - Query analysis uses 4 sub-frame shifts (like the audfprint CLI's match
   mode). Without them match counts drop ~4x and locking gets flaky.
-- Fingerprints use the versioned `harmonic-v1` profile from `filtering.py`.
-  It applies a soft harmonic/percussive mask before Audfprint analysis,
-  retaining 18% of the percussive estimate so percussion-led tracks still
-  produce landmarks. This is not a mel transform: it preserves the waveform's
-  linear frequency grid, phase, length, and timeline.
-- **The database must use the same filter profile as live queries.** A builder
-  should import `fingerprint_core.filtering.DrumRobustAnalyzer` instead of
-  `audfprint_analyze.Analyzer`; inherited `wavfile2hashes()` and
-  `wavfile2peaks()` calls apply the profile automatically. For example:
-
-      from fingerprint_core.filtering import DrumRobustAnalyzer
-      analyzer = DrumRobustAnalyzer(density=70.0)
-      analyzer.maxpairsperpeak = 8
-
-  LibraryTranscribe uses this analyzer automatically and records the profile
-  in new databases. Do not mix older unfiltered fingerprints into a
-  `harmonic-v1` database.
+- Live fingerprint queries use the database's filter profile. LibraryTranscribe
+  defaults to `none`. Its `--fingerprint-filter harmonic-v1` option applies
+  a soft harmonic/percussive mask with an 18% amplitude floor. DrumSync uses
+  unfiltered queries for unmarked legacy databases and logs a warning.
 - Track offsets wrap at ~380.4 s (hash table maxtimebits=14); the
   SkewEstimator unwraps by continuity. Rebuild the DB with a larger
   --maxtimebits if absolute offsets in very long tracks matter.

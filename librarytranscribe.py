@@ -24,7 +24,7 @@
 # is pure Python; other platforms get the latest versions (see pyproject.toml
 # for details).
 # Fingerprinting uses the repository's pinned audfprint submodule plus the
-# shared harmonic-v1 analyzer.  It deliberately avoids audfprint2, whose
+# shared fingerprint analyzers. It deliberately avoids audfprint2, whose
 # numpy requirement is incompatible with the Intel-mac torch wheel.
 # On Intel macs use Python <= 3.12 (the last torch 2.2.2 wheel is cp312).
 """
@@ -96,8 +96,7 @@ from pathlib import Path
 from fingerprint_core.audfprint_runtime import audfprint_analyze
 from fingerprint_core.database import ManagedHashTable
 from fingerprint_core.filtering import (
-    FINGERPRINT_FILTER_PROFILE,
-    DrumRobustAnalyzer,
+    fingerprint_analyzer,
     samples_to_hashes,
 )
 from fingerprint_core.profile import (
@@ -109,7 +108,9 @@ from fingerprint_core.profile import (
     AUDFPRINT_MAXTIMEBITS,
     AUDFPRINT_QUERY_SHIFTS,
     AUDFPRINT_SAMPLERATE,
-    audfprint_params as _shared_audfprint_params,
+    FILTER_PROFILES,
+    UNFILTERED_PROFILE,
+    audfprint_params as _audfprint_params,
 )
 
 __version__ = "0.4.0"
@@ -579,25 +580,22 @@ class _AudfprintUnpickler:
 _AudfprintHashTable = ManagedHashTable
 
 
-def _audfprint_params() -> dict[str, object]:
-    return _shared_audfprint_params()
-
-
-def _new_audfprint_table():
+def _new_audfprint_table(filter_profile=UNFILTERED_PROFILE):
     table = _AudfprintHashTable(
         hashbits=AUDFPRINT_HASHBITS,
         depth=AUDFPRINT_BUCKETSIZE,
         maxtime=(1 << AUDFPRINT_MAXTIMEBITS),
     )
-    table.params.update(_audfprint_params())
+    table.params.update(_audfprint_params(filter_profile))
     return table
 
 
-def _open_audfprint_db(path: Path, rebuild_incompatible=False):
+def _open_audfprint_db(path: Path, rebuild_incompatible=False,
+                       filter_profile=UNFILTERED_PROFILE):
     import gzip
 
     if not path.exists():
-        return _new_audfprint_table()
+        return _new_audfprint_table(filter_profile)
     opener = open if path.suffix.lower() == ".pkl" else gzip.open
     with opener(path, "rb") as file_obj:
         loaded = _AudfprintUnpickler.load(file_obj)
@@ -626,18 +624,21 @@ def _open_audfprint_db(path: Path, rebuild_incompatible=False):
             f"{AUDFPRINT_SAMPLERATE}: {path}")
     stored_profile = table.params.get("filter_profile")
     has_tracks = any(name is not None for name in table.names)
-    if has_tracks and stored_profile != FINGERPRINT_FILTER_PROFILE:
+    if has_tracks and stored_profile != filter_profile:
         if not rebuild_incompatible:
-            description = stored_profile or "unmarked/unfiltered"
+            description = stored_profile or "unmarked"
             raise ValueError(
                 f"audfprint database filter profile is {description!r}, "
-                f"expected {FINGERPRINT_FILTER_PROFILE!r}: {path}. Use "
-                "--force to rebuild it with the shared profile.")
+                f"requested {filter_profile!r}: {path}. Choose a new "
+                "--audfprint-db path or use --force to rebuild.")
         print(f"Rebuilding incompatible audfprint database {path} "
-              f"with filter profile {FINGERPRINT_FILTER_PROFILE}")
-        table = _new_audfprint_table()
-    table.params.update(_audfprint_params())
-    table.dirty = False
+              f"with filter profile {filter_profile}")
+        table = _new_audfprint_table(filter_profile)
+        # Replace the existing file only after a track is fingerprinted.
+        table.dirty = False
+        return table
+    table.params.update(_audfprint_params(filter_profile))
+    table.dirty = stored_profile != filter_profile
     return table
 
 
@@ -951,16 +952,17 @@ def _record_fingerprint_failure(con: sqlite3.Connection, path: Path,
 
 
 def build_fingerprint_database(con: sqlite3.Connection, files: list[Path],
-                               db_path: Path, force=False):
+                               db_path: Path, force=False,
+                               filter_profile=UNFILTERED_PROFILE):
     """Incrementally fingerprint files and atomically update the pickle DB."""
     try:
         table = _open_audfprint_db(
-            db_path, rebuild_incompatible=force)
+            db_path, rebuild_incompatible=force, filter_profile=filter_profile)
     except Exception as exc:
         sys.exit(f"error: could not open audfprint database {db_path}: {exc}")
 
     known_names = {name for name in table.names if name is not None}
-    analyzer = DrumRobustAnalyzer(density=AUDFPRINT_DENSITY)
+    analyzer = fingerprint_analyzer(filter_profile, density=AUDFPRINT_DENSITY)
     analyzer.maxpairsperpeak = AUDFPRINT_FANOUT
     records = []
     n_done = n_skip = n_fail = 0
@@ -1124,6 +1126,9 @@ def main(argv=None):
                         help="MIDI output tree root (default: <root>/midi)")
     parser.add_argument("--no-audfprint", action="store_true",
                         help="Skip audfprint database creation/update")
+    parser.add_argument("--fingerprint-filter", choices=FILTER_PROFILES,
+                        default=UNFILTERED_PROFILE,
+                        help="Waveform filter for fingerprinting (default: none)")
     parser.add_argument("--force", action="store_true",
                         help="Re-transcribe and re-fingerprint unchanged files")
     parser.add_argument("--no-stream-vote", action="store_true",
@@ -1168,7 +1173,8 @@ def main(argv=None):
               f"hashbits={AUDFPRINT_HASHBITS} bucketsize={AUDFPRINT_BUCKETSIZE} "
               f"maxtimebits={AUDFPRINT_MAXTIMEBITS} "
               f"DB shifts={AUDFPRINT_DB_SHIFTS} "
-              f"query shifts={AUDFPRINT_QUERY_SHIFTS}")
+              f"query shifts={AUDFPRINT_QUERY_SHIFTS} "
+              f"filter={args.fingerprint_filter}")
     if args.limit:
         files = files[: args.limit]
 
@@ -1203,7 +1209,8 @@ def main(argv=None):
     fp_done = fp_skip = fp_fail = 0
     if not args.no_audfprint:
         fp_done, fp_skip, fp_fail, interrupted = build_fingerprint_database(
-            con, files, fingerprint_db_path, force=args.force)
+            con, files, fingerprint_db_path, force=args.force,
+            filter_profile=args.fingerprint_filter)
         print(f"Fingerprints: {fp_done} added/updated, {fp_skip} already up to "
               f"date, {fp_fail} failed. DB: {fingerprint_db_path}")
         if interrupted:

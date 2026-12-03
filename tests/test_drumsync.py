@@ -400,6 +400,20 @@ class MatchingTests(unittest.TestCase):
 
 
 class FilteringTests(unittest.TestCase):
+    def test_queries_follow_database_filter_profile(self):
+        for params, expected in [
+            ({}, "none"),
+            ({"filter_profile": "none"}, "none"),
+            ({"filter_profile": "harmonic-v1"}, "harmonic-v1"),
+        ]:
+            with self.subTest(params=params):
+                table = SimpleNamespace(params=params, hashbits=4, maxtimebits=8)
+                rec = Recognizer(None, None, None, ht=table)
+                self.assertEqual(rec.analyzer.filter_profile, expected)
+        table = SimpleNamespace(params={"filter_profile": "unknown"})
+        with self.assertRaisesRegex(ValueError, "filter profile"):
+            Recognizer(None, None, None, ht=table)
+
     def test_harmonic_profile_preserves_tone_and_attenuates_strikes(self):
         seconds = 2.0
         count = int(seconds * TARGET_SR)

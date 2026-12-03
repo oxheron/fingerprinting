@@ -68,29 +68,32 @@ mount; `-o` and `--audfprint-db` accept absolute paths for the same
 reason).
 
 The same run also creates `audfprint.pklz` in the library root. It is updated
-incrementally, uses absolute FLAC paths as track identifiers, and uses this
-fixed profile:
+incrementally, uses absolute FLAC paths as track identifiers, and uses these
+defaults:
 
 ```text
 samplerate: 11025       density: 70        fanout: 8
 hashbits: 20            bucketsize: 256    maxtimebits: 17
 database shifts: 0      query shifts: 4
-filter profile: harmonic-v1
+filter profile: none
 ```
 
-Use `--audfprint-db NAME.pklz` to choose another path or `--no-audfprint` to
-skip fingerprinting. `--force` rebuilds fingerprints as well as MIDI. An
-existing populated database without the `harmonic-v1` marker is rejected to
-prevent filtered and unfiltered hashes from being mixed; `--force` replaces
-it with a database using the shared profile. The
-database is saved every 500 new fingerprints and at the end of the pass, so
+Add `--fingerprint-filter harmonic-v1` to attenuate percussion in fingerprints.
+DrumSync reads the profile from the database. To switch an existing filtered
+library to unfiltered fingerprints, use `--audfprint-db unfiltered.pklz` to
+build a separate database and reuse up-to-date MIDI. To replace the existing
+database in place, use `--force`, which also re-transcribes MIDI. Incremental
+updates require a matching profile marker on populated databases.
+Use `--no-audfprint` to skip fingerprinting.
+
+The database is saved every 500 new fingerprints and at the end of the pass, so
 an interrupted run loses at most the work since the last checkpoint. The
 hash table occupies about 1 GiB in memory with this geometry; the `.pklz`
 file is gzip-compressed and grows as fingerprints are added. Seventeen time
 bits allow roughly 51-minute track offsets and up to 32,767 track IDs.
 
-The output is compatible with audfprint's `match` command. Query with the
-requested four sub-frame shifts:
+Query a default unfiltered database with audfprint's `match` command and four
+sub-frame shifts:
 
 ```sh
 audfprint match --dbase /music/files/audfprint.pklz --shifts 4 query.wav

@@ -30,17 +30,18 @@ from fingerprint_core.audfprint_runtime import (
     load_audfprint_match,
 )
 from fingerprint_core.filtering import (
-    FINGERPRINT_FILTER_PROFILE,
+    fingerprint_analyzer,
     samples_to_hashes,
 )
 from fingerprint_core.profile import (
     AUDFPRINT_DENSITY,
     AUDFPRINT_FANOUT,
     AUDFPRINT_QUERY_SHIFTS,
+    FILTER_PROFILES,
+    UNFILTERED_PROFILE,
 )
 
 from .capture import TARGET_SR  # noqa: E402
-from .filtering import DrumRobustAnalyzer  # noqa: E402
 from .pathmap import PathRemap  # noqa: E402
 from .position import ClockDriftEstimator  # noqa: E402
 
@@ -56,13 +57,11 @@ def _log(message):
 def validate_hash_table(ht):
     """Reject a database built with an incompatible fingerprint profile."""
     stored_profile = ht.params.get("filter_profile")
-    if stored_profile is None:
+    if "filter_profile" not in ht.params:
         _log("recognizer: WARNING: database has no filter-profile marker; "
-             "compatibility cannot be verified")
-    elif stored_profile != FINGERPRINT_FILTER_PROFILE:
-        raise ValueError(
-            "database filter profile %r does not match recognizer profile %r"
-            % (stored_profile, FINGERPRINT_FILTER_PROFILE))
+             "assuming unfiltered fingerprints")
+    elif stored_profile not in FILTER_PROFILES:
+        raise ValueError(f"Unknown fingerprint filter profile {stored_profile!r}")
 
 
 def load_hash_table(dbase):
@@ -180,7 +179,8 @@ class Recognizer(threading.Thread):
         # compatibility. The service injects its process-owned table so every
         # disposable session skips this expensive load.
         self.ht = load_hash_table(dbase) if ht is None else ht
-        self.analyzer = DrumRobustAnalyzer(density=density)
+        profile = self.ht.params.get("filter_profile", UNFILTERED_PROFILE)
+        self.analyzer = fingerprint_analyzer(profile, density=density)
         self.analyzer.maxpairsperpeak = fanout
         _log("recognizer: fingerprint filter profile %s" %
              self.analyzer.filter_profile)

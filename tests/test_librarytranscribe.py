@@ -4,10 +4,11 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import librarytranscribe as lt
 from fingerprint_core.audfprint_runtime import hash_table
-from fingerprint_core.filtering import DrumRobustAnalyzer
+from fingerprint_core.filtering import DrumRobustAnalyzer, UnfilteredAnalyzer
 
 try:
     import tomllib
@@ -16,9 +17,26 @@ except ModuleNotFoundError:  # Python 3.10
 
 
 class CoreTests(unittest.TestCase):
-    def test_database_builder_uses_shared_filtered_analyzer(self):
-        self.assertIs(lt.DrumRobustAnalyzer, DrumRobustAnalyzer)
-        self.assertEqual("harmonic-v1", DrumRobustAnalyzer.filter_profile)
+    def test_cli_switches_fingerprint_profile_only_on_rebuild(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(
+            lt, AUDFPRINT_HASHBITS=4, AUDFPRINT_BUCKETSIZE=5,
+        ), mock.patch.object(lt, "_fingerprint_file", return_value=[(1, 2)]) as extract:
+            root = Path(tmp)
+            (root / "track.flac").touch()
+            database = root / "audfprint.pklz"
+            with mock.patch.object(lt, "read_flac_meta", side_effect=ValueError):
+                lt.main([tmp])
+                self.assertIs(type(extract.call_args.args[1]), UnfilteredAnalyzer)
+                self.assertEqual(lt._open_audfprint_db(database).params["filter_profile"], "none")
+                filtered = [tmp, "--fingerprint-filter", "harmonic-v1"]
+                with self.assertRaisesRegex(SystemExit, "filter profile"):
+                    lt.main(filtered)
+                lt.main([*filtered, "--force"])
+                self.assertIsInstance(extract.call_args.args[1], DrumRobustAnalyzer)
+                with self.assertRaisesRegex(SystemExit, "filter profile"):
+                    lt.main([tmp])
+                lt.main(filtered)
+                self.assertEqual(extract.call_count, 2)
 
     def test_audfprint_profile(self):
         self.assertEqual(
@@ -32,7 +50,7 @@ class CoreTests(unittest.TestCase):
                 "maxtimebits": 17,
                 "db_shifts": 0,
                 "query_shifts": 4,
-                "filter_profile": "harmonic-v1",
+                "filter_profile": "none",
             },
         )
 
@@ -123,7 +141,7 @@ class CoreTests(unittest.TestCase):
             runtime_table = hash_table.HashTable(str(path))
             self.assertEqual(runtime_table.names, table.names)
             self.assertEqual(
-                runtime_table.params["filter_profile"], "harmonic-v1")
+                runtime_table.params["filter_profile"], "none")
             self.assertTrue(np.array_equal(runtime_table.table, table.table))
 
     def test_hashes_match_audfprint_reference_fixture(self):
@@ -149,6 +167,11 @@ class CoreTests(unittest.TestCase):
         analyzer = lt._AudfprintAnalyzer()
         peaks = analyzer._find_peaks(audio)
         hashes = analyzer.hashes(audio)
+        default_analyzer = lt.fingerprint_analyzer(
+            lt._audfprint_params()["filter_profile"], lt.AUDFPRINT_DENSITY)
+        default_analyzer.maxpairsperpeak = lt.AUDFPRINT_FANOUT
+        np.testing.assert_array_equal(
+            hashes, lt.samples_to_hashes(default_analyzer, audio, sample_rate))
         self.assertEqual(len(peaks), 19)
         self.assertEqual(len(hashes), 29)
         self.assertEqual(

@@ -8,12 +8,13 @@ AUDFPRINT_BUCKETSIZE = 256
 AUDFPRINT_MAXTIMEBITS = 17
 AUDFPRINT_DB_SHIFTS = 0
 AUDFPRINT_QUERY_SHIFTS = 4
+UNFILTERED_PROFILE = "none"
+FINGERPRINT_FILTER_PROFILE = "harmonic-v1"
+FILTER_PROFILES = (UNFILTERED_PROFILE, FINGERPRINT_FILTER_PROFILE)
 
 
-def audfprint_params():
+def audfprint_params(filter_profile=UNFILTERED_PROFILE):
     """Return metadata persisted with a compatible fingerprint database."""
-    from .filtering import FINGERPRINT_FILTER_PROFILE
-
     return {
         "samplerate": AUDFPRINT_SAMPLERATE,
         "density": AUDFPRINT_DENSITY,
@@ -23,5 +24,5 @@ def audfprint_params():
         "maxtimebits": AUDFPRINT_MAXTIMEBITS,
         "db_shifts": AUDFPRINT_DB_SHIFTS,
         "query_shifts": AUDFPRINT_QUERY_SHIFTS,
-        "filter_profile": FINGERPRINT_FILTER_PROFILE,
+        "filter_profile": filter_profile,
     }
