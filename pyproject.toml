@@ -58,8 +58,8 @@ librarytranscribe = "librarytranscribe:main"
 path = "librarytranscribe.py"
 
 # LibraryTranscribe is the independently releasable artifact built at the
-# repository root. DrumSync stays outside this wheel; a later DrumSync build
-# can package drumsync + fingerprint_core + the same audfprint submodule.
+# repository root. DrumSync stays outside this wheel; its separate PyInstaller
+# build packages drumsync + fingerprint_core + the same audfprint submodule.
 [tool.hatch.build]
 ignore-vcs = true
 exclude = [

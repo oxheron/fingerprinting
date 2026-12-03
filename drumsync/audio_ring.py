@@ -1,11 +1,11 @@
 """Read-only consumer of the C++ audio capture ring.
 
-The application mmaps a plain file (/dev/shm/audio on Linux, /tmp/audio on
-macOS) holding a header and a float32 ring of the last ~12 seconds of mic
-audio. This module samples the most recent window of it, timestamped on the
-CLOCK_MONOTONIC epoch, without any locks: the writer publishes position and
-time in a single atomic u64, and keeps a 4-second safety margin between what
-it writes and what readers copy.
+The application mmaps a private file whose path is passed to DrumSync with
+``--ring-path``. It holds a header and a float32 ring of the last ~12 seconds
+of mic audio. This module samples the most recent window of it, timestamped
+on the CLOCK_MONOTONIC epoch, without any locks: the writer publishes position
+and time in a single atomic u64, and keeps a 4-second safety margin between
+what it writes and what readers copy.
 
 Layout (little-endian, data at byte 64):
     0   u64  state       (frames_written << 24) | (CLOCK_MONOTONIC ms & 0xFFFFFF)

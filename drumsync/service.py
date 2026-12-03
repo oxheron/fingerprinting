@@ -9,6 +9,7 @@ import threading
 import time
 
 from .capture import Fanout, LiveSource, RingSource, SimulatedSource
+from .ffmpeg import configure_ffmpeg
 from .pathmap import PathRemap, infer_strip, parse_exts, resolved_count
 from .position import PositionTracker
 from .recognize import Recognizer, load_hash_table
@@ -27,7 +28,7 @@ def _source_for_args(args, fanout):
     if args.simulate:
         return SimulatedSource(fanout, args.simulate, speed=args.speed)
     if args.ring:
-        return RingSource(fanout)
+        return RingSource(fanout, path=args.ring_path)
     device = args.device
     if device is not None and device.isdigit():
         device = int(device)
@@ -124,6 +125,10 @@ class DrumSyncService(object):
         self.args = args
         self.publish = event_publish
         self.source_factory = source_factory
+        self.ffmpeg = None
+        if args.audio_root:
+            self.ffmpeg = configure_ffmpeg()
+            _log("service: using ffmpeg at %s" % self.ffmpeg)
         self.ht = (load_hash_table(args.dbase)
                    if database is None else database)
         # This cache is derived solely from the immutable table, so it is safe
@@ -322,6 +327,9 @@ def _argument_parser():
     ap.add_argument("--ring", action="store_true",
                     help="read audio from the C++ app's shared-memory ring "
                          "buffer instead of opening the mic directly")
+    ap.add_argument("--ring-path", default=None,
+                    help="path to the C++ shared-memory ring file "
+                         "(with --ring; defaults to the legacy fixed path)")
     ap.add_argument("--simulate", default=None,
                     help="audio file to feed instead of the mic")
     ap.add_argument("--speed", type=float, default=1.0,

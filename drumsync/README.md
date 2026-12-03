@@ -17,7 +17,8 @@ From the repository root:
         --diagnose-audio
 
     # Read from the C++ app's shared-memory audio ring instead of the mic
-    python3 -m drumsync.service --dbase /music/files/audfprint.pklz --ring
+    python3 -m drumsync.service --dbase /music/files/audfprint.pklz --ring \
+        --ring-path /path/from/coco-clapper
 
     # Simulated (feed an audio file as if it were the mic)
     python3 -m drumsync.service --dbase /music/files/audfprint.pklz \
@@ -25,6 +26,7 @@ From the repository root:
 
     # Point GCC-PHAT position tracking at a local copy of the audio
     python3 -m drumsync.service --dbase /music/files/audfprint.pklz --ring \
+        --ring-path /path/from/coco-clapper \
         --audio-root /music/files
 
 The process loads the database and path mapping once, publishes
@@ -43,9 +45,10 @@ same integer `session`. Each start creates clean capture, queue, recognition,
 and position-tracking objects; only the immutable audfprint table and derived
 per-track hash-dictionary cache survive a pause.
 
-Flags: `--device` (sounddevice input index/name), `--ring`, `--simulate
-<file>`, `--speed <factor>`, `--diagnose-audio`, plus the audio-path remap
-flags below. List device indexes with `python3 -m sounddevice`. Direct mic
+Flags: `--device` (sounddevice input index/name), `--ring`, `--ring-path`,
+`--simulate <file>`, `--speed <factor>`, `--diagnose-audio`, plus the
+audio-path remap flags below. List device indexes with
+`python3 -m sounddevice`. Direct mic
 mode captures an input device; it does not capture the computer's output
 digitally. For a speaker-to-mic test, select the physical mic with `--device`
 and play through speakers rather than headphones. Capturing system output
@@ -54,7 +57,17 @@ directly on macOS requires a loopback audio device.
 Recognition and skew tracking need only the `.pklz` database. GCC-PHAT
 position tracking additionally needs the original audio; the remap flags
 turn the paths stored in the DB (absolute `.afpt` paths from the machine
-that built it) into local audio files:
+that built it) into local audio files.
+
+The audfprint decoder invokes a system-installed `ffmpeg` for those reference
+files. DrumSync verifies it with `ffmpeg -version` during startup whenever
+`--audio-root` is used. It searches inherited `PATH` first, followed by the
+standard Homebrew locations on Intel and Apple Silicon, MacPorts, and common
+Linux locations. Set `COCO_FFMPEG=/absolute/path/to/ffmpeg` for an unusual
+installation. Failure is published as a fatal event, so Coco Clapper displays
+the missing/broken dependency on its fingerprint page.
+
+The remap flags are:
 
 - `--audio-root <dir>` local directory the audio lives under. Without it,
   position tracking is effectively off (stored paths won't resolve here)
@@ -89,7 +102,7 @@ time; see EVENTS.md.
 | module        | job |
 |---------------|-----|
 | capture.py    | one source (live mic / shared-memory ring / file sim) -> mono float32 blocks @ 11025 Hz, each stamped with a physical capture time, fanned out to N consumer queues; ring-rate conversion uses a phase-continuous streaming FIR (slow consumers drop oldest, capture never stalls) |
-| audio_ring.py | read-only reader of the C++ app's shared-memory audio ring (`/tmp/audio` on macOS, `/dev/shm/audio` on Linux); lock-free via a single atomic u64 state word; `WavRing` test double backed by a WAV file |
+| audio_ring.py | read-only reader of the C++ app's private shared-memory audio-ring file; lock-free via a single atomic u64 state word; `WavRing` test double backed by a WAV file |
 | filtering.py  | shared `harmonic-v1` soft harmonic/percussive filter and `DrumRobustAnalyzer`; use this analyzer for both database construction and live queries |
 | recognize.py  | accepts the process-owned DB; SEARCHING (full `match_hashes` over the whole DB) -> LOCKED (verify against ONLY the locked track's hash dict at the expected offset, cheap) -> re-search after N strikes; distinct-track confidence margin; bounded affine clock model with hash-time wrap unwrapping |
 | position.py   | once locked, combines raw and harmonic-emphasized multiband GCC-PHAT across three temporal slices, narrows its lag search after acquisition, requires a nearby estimate from the preceding cycle, fits position directly against the physical capture clock, and publishes diagnostics plus accepted `precise_tracking` events |

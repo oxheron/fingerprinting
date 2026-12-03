@@ -14,10 +14,10 @@ waveform filter and audfprint profile. `audfprint/` remains the pinned
 | Path | Purpose | Release boundary |
 |---|---|---|
 | `librarytranscribe.py` | Library scanner, transcription, MIDI, SQLite, and fingerprint database builder | Built now as the `librarytranscribe` wheel |
-| `drumsync/` | Real-time capture, recognition, and precise position tracking | Source-only for now; can become a separate wheel later |
+| `drumsync/` | Real-time capture, recognition, and precise position tracking | Frozen as the private Coco Clapper helper |
 | `fingerprint_core/` | Shared audfprint loading, parameters, and filtering | Included in application wheels |
 | `audfprint/` | Pinned local fork | Git submodule; included in the LibraryTranscribe wheel |
-| `scripts/` | LibraryTranscribe release tooling | Not installed |
+| `scripts/` | LibraryTranscribe release tooling and the DrumSync bundle builder | Not installed |
 | `tests/` | Tests for both applications and their shared contract | Not installed |
 
 ## Clone and test
@@ -31,6 +31,25 @@ The existing environment can be used directly with `.venv/bin/python` on
 macOS/Linux. See [LibraryTranscribe](docs/librarytranscribe.md) for its large
 ML dependency set and release process. See [DrumSync](drumsync/README.md) for
 capture modes, database path mapping, and its JSON protocol.
+
+Build the host-native, one-directory DrumSync helper from the combined
+checkout with:
+
+```sh
+python3 fingerprinting/scripts/build_drumsync_bundle.py
+```
+
+The output is `../build/drumsync-service/` relative to this repository (the
+top-level `coco-clapper/build/drumsync-service/` directory). Its isolated
+build environment and PyInstaller work files also stay under that ignored
+top-level `build/` directory. The bundle deliberately omits `sounddevice`:
+Coco Clapper always supplies capture through `--ring`; source-tree direct-mic
+mode remains available from the normal development environment. Precise
+position tracking still invokes the native `ffmpeg` command to decode the
+reference library. It remains a system prerequisite rather than part of the
+bundle; DrumSync checks inherited `PATH`, the usual Homebrew/MacPorts/Linux
+locations, and the explicit `COCO_FFMPEG` override before accepting an audio
+root.
 
 ## Run
 
@@ -52,9 +71,9 @@ rebuilt to guarantee that their fingerprints use the same filter as queries.
 
 The root `pyproject.toml` deliberately builds only LibraryTranscribe plus its
 shared runtime. This keeps its version and heavyweight model release separate
-from a future DrumSync release. The same shallow layout allows a later
-DrumSync build configuration to include `drumsync/`, `fingerprint_core/`, and
-the pinned `audfprint/` source without moving or duplicating them.
+from DrumSync's private PyInstaller build, which includes `drumsync/`,
+`fingerprint_core/`, and the pinned audfprint runtime without pulling the
+offline transcription dependency set into Coco Clapper.
 
 The model is not embedded in the wheel. It is published as `model.pt` with
 `thresholds.json` beside the wheel in the same versioned release, then cached
